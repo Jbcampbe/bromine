@@ -5,6 +5,7 @@
 
 pub mod theme;
 
+mod cell_text;
 mod csv_grid;
 mod editor;
 mod json_view;
@@ -15,6 +16,7 @@ mod markdown_row;
 mod markdown_table;
 mod markdown_view;
 pub mod text_actions;
+mod text_field;
 mod text_view;
 mod workspace;
 

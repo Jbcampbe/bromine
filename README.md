@@ -45,9 +45,9 @@ upload, no telemetry.
   200,000-row CSV is parsed once and only the visible rows are ever laid out.
 - **The spreadsheet conventions you already know.** Row numbers down the left
   edge, column letters `A` to `Z` to `AA` along the top, and a header that sorts.
-- **Enough editing to fix the file you opened.** Type into a cell, add or remove
-  rows and columns, undo any of it, then write it back with `Cmd+S`. No
-  save-as-you-type.
+- **Enough editing to fix the file you opened.** Type into a cell, paste a block,
+  fill a column, find and replace, rename a header, rearrange rows and columns,
+  undo any of it, then write it back with `Cmd+S`. No save-as-you-type.
 - **Bad news, stated plainly.** Repaired rows, lossily decoded bytes, and
   read-only files show up in the status strip instead of disappearing.
 
@@ -56,11 +56,14 @@ upload, no telemetry.
 ![Bromine filtering a CSV to the four POST requests, with a match count and clear action](docs/screenshots/filter.png)
 
 Click a column header to sort it. Numeric columns sort as numbers, so `9` comes
-before `10`, and clicking the same header again reverses the order. Type into the
+before `10`, clicking the same header again reverses the order, and `clear sort`
+goes back to file order. Type into the
 search bar to filter as you type; each tab keeps its own sort and query.
 
-A mark is exactly one thing: a cell, a row, or a column. Click a cell, a row
-number, or a column letter, or move the mark with the arrow keys. The mark gets a
+A mark is a block of cells, a run of rows, or a run of columns. Click a cell, a
+row number, or a column letter, or move the mark with the arrow keys. Drag,
+`Shift`-click, or hold `Shift` with the arrow keys to mark more than one, and
+`Cmd+A` to mark everything shown. The mark gets a
 wash, and the row number and column letter beside it light up, so a mark inside a
 wide row still says where it started.
 
@@ -71,6 +74,7 @@ wide row still says where it started.
 | Cell | Its value |
 | Row | One row of tab-separated values |
 | Column | One value per line |
+| Block | One line per row, tab-separated |
 
 Scroll in one axis at a time: a trackpad gesture keeps the direction it started
 in, so a diagonal swipe does not drag the grid diagonally. Thin scrollbars along
@@ -94,6 +98,39 @@ click to come back.
 
 Every edit shares one undo history: typing in a cell, adding a row, and removing
 a column all undo with `Cmd+Z` and redo with `Shift+Cmd+Z`.
+
+## Edit a block
+
+These work on whatever is marked, with no cell open:
+
+| Keys | What they do |
+| :--- | :--- |
+| `Cmd+X` / `Cmd+V` | Cut, or paste with the top-left corner at the mark |
+| `Backspace` or `Delete` | Empty the marked cells |
+| `Cmd+D` / `Cmd+R` | Fill down from the top row, or right from the left column |
+| `Cmd+Enter` / `Shift+Cmd+Enter` | Add a row below or above |
+| `Option+Cmd+Right` / `Option+Cmd+Left` | Add a column to the right or left |
+| `Cmd+Backspace` | Remove the marked rows, or the marked columns |
+| `Option+Cmd+Backspace` | Remove the columns the mark is in |
+| `Shift+Cmd+D` | Duplicate the marked rows or columns |
+| `Option` + arrow keys | Move the marked rows or columns |
+
+A paste that runs past the last row or column adds the ones it needs. One copied
+value, or a block that fits a whole number of times, fills the whole mark. Rows
+move only in file order, so clear the sort and the filter first. `Backspace` edits
+the filter when nothing is marked.
+
+Double-click a column name to rename it, or mark the column and press `Enter`.
+Drag the right edge of a header to resize the column, and double-click that edge
+to fit the contents again. Widths are not saved: a CSV has nowhere to keep them.
+
+## Find and replace
+
+`Cmd+F` opens the find bar. `Enter` marks the next matching cell, `Shift+Enter`
+the previous one, and `Cmd+G` and `Shift+Cmd+G` do the same from the grid. `Tab`
+moves to the replacement, where `Enter` replaces in the marked cell and goes on to
+the next. `replace all` is one undo step. Only the rows the filter shows are
+searched or changed, and headers are not searched. `Aa` makes case matter.
 
 ## JSON, line by line
 
@@ -251,12 +288,11 @@ Bromine is early, deliberately small, and open source. CSV/TSV, JSON, Markdown,
 and plain text are wired end to end. What is not there yet:
 
 - Editing JSON, or collapsing it into a tree
-- Multi-cell selection, fill, and block paste in the grid, and drag-selection
-  that auto-scrolls past the viewport
+- Drag-selection that auto-scrolls past the viewport, and dragging a fill handle
 - A blinking caret, merged or multi-line table cells, and inline images that flow
   inside a paragraph
 - Spellcheck, find, tags, and a focus mode for Markdown
-- Dragging column edges, draggable scrollbars, and reordering tabs
+- Draggable scrollbars, and reordering tabs
 - Searching inside a JSON document
 
 ## Development
