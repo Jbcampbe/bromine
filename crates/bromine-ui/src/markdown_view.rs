@@ -6,8 +6,11 @@
 //! is the only truth; every edit reparses the document, so row N stays line N
 //! and a click can always be turned back into a byte offset.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use bromine_core::{
     Alignment, BlockId, CellPosition, EditKind, MarkdownDocument, Row, RowKind, UndoOutcome,
@@ -15,18 +18,17 @@ use bromine_core::{
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Div, Element, ElementId, Entity,
     EntityInputHandler, FocusHandle, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Point, Render, ScrollHandle,
-    SharedString, Style, TextAlign, UTF16Selection, Window, div, point, prelude::*, px, relative,
-    size, uniform_list,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle,
+    SharedString, Style, Task, UTF16Selection, Window, div, point, prelude::*, px, relative, size,
+    uniform_list,
 };
 
 use crate::editor::{self, EditorState, TextInputBridge};
-use crate::markdown_image::image_element;
+use crate::markdown_flow::FlowRecord;
+use crate::markdown_page::{PageCache, page_elements};
 use crate::markdown_row::{
-    CellLayouts, RowLayouts, ShapedTextElement, TextKey, base_style, row_display_offset,
-    row_source_offset, row_visual,
+    CellLayouts, RowLayouts, TextKey, row_display_offset, row_source_offset,
 };
-use crate::markdown_table::table_element;
 use crate::text_actions::{
     Backspace, Copy, Cut, Delete, DocumentEnd, DocumentStart, Down, End, Enter, Home, Left,
     Outdent, Paste, Redo, Right, SelectAll, SelectDown, SelectEnd, SelectHome, SelectLeft,
@@ -37,7 +39,14 @@ use crate::theme;
 
 /// The widest the prose column gets. Past this, long lines become hard to track
 /// and the eye spends more time finding the start of the next line.
-pub(crate) const COLUMN_MAX_WIDTH: f32 = 720.0;
+///
+/// This is the width of a README on a GitHub repository page, so lines, rows of
+/// badges, and wide tables break where their author saw them break.
+pub(crate) const COLUMN_MAX_WIDTH: f32 = 894.0;
+
+/// How far from any text a click still finds it. This covers the padding of
+/// code blocks and table cells.
+const CLICK_REACH: f32 = 32.0;
 
 /// The padding between the column and the window edge.
 const COLUMN_PADDING: f32 = 32.0;
@@ -51,8 +60,12 @@ const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 /// A file with more rows than this is opened read-only.
 const MAX_ROWS: usize = 20_000;
 
-/// The width of the gutter that holds list markers and checkboxes.
-const PREFIX_WIDTH: f32 = 26.0;
+/// How far a point is outside some bounds.
+fn distance(bounds: &Bounds<Pixels>, position: Point<Pixels>) -> f32 {
+    let beside = (bounds.left() - position.x).max(position.x - bounds.right());
+    let above = (bounds.top() - position.y).max(position.y - bounds.bottom());
+    f32::from(beside.max(px(0.0)) + above.max(px(0.0)))
+}
 
 pub struct MarkdownView {
     path: PathBuf,
@@ -63,6 +76,15 @@ pub struct MarkdownView {
     pub(crate) cell: Option<CellPosition>,
     pub(crate) row_layouts: RowLayouts,
     pub(crate) cell_layouts: CellLayouts,
+    /// The flows the last frame painted. Unlike the rows above, these are not
+    /// tied to one source line.
+    flows: Vec<FlowRecord>,
+    pub(crate) page_cache: RefCell<PageCache>,
+    /// The `<details>` sections, counted from the top, that are not in the
+    /// state the document opens them in.
+    pub(crate) toggled_details: HashSet<usize>,
+    opened_at: Instant,
+    animation: Option<Task<()>>,
     scroll: ScrollHandle,
     save_error: Option<SharedString>,
     read_only: Option<SharedString>,
@@ -93,6 +115,11 @@ impl MarkdownView {
             cell: None,
             row_layouts: RowLayouts::default(),
             cell_layouts: CellLayouts::default(),
+            flows: Vec::new(),
+            page_cache: RefCell::default(),
+            toggled_details: HashSet::new(),
+            opened_at: Instant::now(),
+            animation: None,
             scroll: ScrollHandle::new(),
             save_error: None,
             read_only,
@@ -164,6 +191,114 @@ impl MarkdownView {
         }
     }
 
+    pub(crate) fn record_flow(&mut self, record: FlowRecord) {
+        self.flows.push(record);
+    }
+
+    pub(crate) fn scroll_offset(&self) -> Point<Pixels> {
+        self.scroll.offset()
+    }
+
+    /// How long the document has been open, which is what animated images are
+    /// timed against.
+    pub(crate) fn animation_clock(&self) -> Duration {
+        self.opened_at.elapsed()
+    }
+
+    /// Redraw when a visible animation is due its next frame.
+    pub(crate) fn schedule_animation_frame(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        if self.animation.is_some() {
+            return;
+        }
+        self.animation = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = view.update(cx, |view, cx| {
+                view.animation = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(crate) fn toggle_details(&mut self, index: usize, cx: &mut Context<Self>) {
+        if !self.toggled_details.remove(&index) {
+            self.toggled_details.insert(index);
+        }
+        // A section holding the caret stays open, so let go of the caret's
+        // block or the click would seem to do nothing.
+        self.active_block = None;
+        self.cell = None;
+        self.page_cache.borrow_mut().forget_heights();
+        cx.notify();
+    }
+
+    /// The source offset under a point on the rendered page, or nearest to it
+    /// when the point is in the space around some text.
+    fn flow_offset(&self, position: Point<Pixels>, reach: f32) -> Option<usize> {
+        self.flows
+            .iter()
+            .map(|record| (distance(&record.bounds, position), record))
+            .filter(|(distance, _)| *distance < reach)
+            .min_by(|(a, _), (b, _)| a.total_cmp(b))
+            .and_then(|(_, record)| {
+                record
+                    .layout
+                    .source_for_point(position - record.bounds.origin)
+            })
+    }
+
+    /// A click in the space between blocks, or below the last one, goes to the
+    /// text nearest to it. Whatever has a use for a click stops it before here.
+    fn on_page_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let row = self
+            .row_layouts
+            .iter()
+            .map(|(row, record)| (distance(&record.bounds, event.position), *row))
+            .min_by(|(a, _), (b, _)| a.total_cmp(b));
+        let nearer = self
+            .flows
+            .iter()
+            .any(|record| Some(distance(&record.bounds, event.position)) < row.map(|(at, _)| at));
+        match row {
+            Some((_, row)) if !nearer => self.on_row_mouse_down(row, event, window, cx),
+            _ => {
+                let caret = self.editor.caret;
+                let offset = self.flow_offset(event.position, f32::MAX);
+                self.on_flow_mouse_down(offset.unwrap_or(caret), event, window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn on_flow_mouse_down(
+        &mut self,
+        fallback: usize,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only.is_some() {
+            return;
+        }
+        cx.stop_propagation();
+        self.focus(window);
+        self.document.break_undo_group();
+        self.editor.dragging = true;
+        let offset = self
+            .flow_offset(event.position, CLICK_REACH)
+            .unwrap_or(fallback);
+        if event.modifiers.shift {
+            self.editor.select_to(offset);
+        } else {
+            self.editor.move_to(offset);
+        }
+        self.refresh_active();
+        cx.notify();
+    }
+
     fn refresh_active(&mut self) {
         self.active_block = self.document.block_of_offset(self.editor.caret);
         self.cell = self.document.cell_at_offset(self.editor.caret);
@@ -226,7 +361,7 @@ impl MarkdownView {
         self.after_edit(caret, cx);
     }
 
-    fn on_row_mouse_down(
+    pub(crate) fn on_row_mouse_down(
         &mut self,
         row: usize,
         event: &MouseDownEvent,
@@ -236,6 +371,7 @@ impl MarkdownView {
         if self.read_only.is_some() {
             return;
         }
+        cx.stop_propagation();
         self.focus(window);
         self.document.break_undo_group();
         self.editor.dragging = true;
@@ -261,6 +397,7 @@ impl MarkdownView {
         if self.read_only.is_some() {
             return;
         }
+        cx.stop_propagation();
         self.focus(window);
         self.document.break_undo_group();
         self.editor.dragging = true;
@@ -283,11 +420,11 @@ impl MarkdownView {
                 Some((cell.source.start + display).min(cell.source.end))
             })
             .or_else(|| {
-                self.document
-                    .tables()
-                    .get(table)?
-                    .cell(row, column)
-                    .map(|cell| cell.source.start)
+                let cell = self.document.tables().get(table)?.cell(row, column)?;
+                let offset = self.flow_offset(event.position, CLICK_REACH);
+                Some(offset.map_or(cell.source.start, |offset| {
+                    offset.clamp(cell.source.start, cell.source.end)
+                }))
             })
             .unwrap_or(0);
 
@@ -297,7 +434,7 @@ impl MarkdownView {
         cx.notify();
     }
 
-    fn offset_for_row_position(&self, row: usize, position: Point<gpui::Pixels>) -> usize {
+    fn offset_for_row_position(&self, row: usize, position: Point<Pixels>) -> usize {
         if let Some(record) = self.row_layouts.get(&row)
             && record.bounds.contains(&position)
         {
@@ -314,7 +451,7 @@ impl MarkdownView {
             .unwrap_or(0)
     }
 
-    fn offset_for_position(&self, position: Point<gpui::Pixels>) -> usize {
+    fn offset_for_position(&self, position: Point<Pixels>) -> usize {
         for (row, record) in &self.row_layouts {
             if record.bounds.contains(&position) {
                 let local = position - record.bounds.origin;
@@ -350,11 +487,12 @@ impl MarkdownView {
                 return (cell.source.start + display).min(cell.source.end);
             }
         }
-        self.editor.caret
+        self.flow_offset(position, CLICK_REACH)
+            .unwrap_or(self.editor.caret)
     }
 
     fn vertical(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
-        let line = self.document.text().line_of(self.editor.caret);
+        let line = self.document.line_of(self.editor.caret);
         let last = self.document.rows().len().saturating_sub(1);
         let target_line = (line as isize + delta).clamp(0, last as isize) as usize;
 
@@ -388,10 +526,11 @@ impl MarkdownView {
                 row_source_offset(self, target_line, display)
             })
             .or_else(|| {
-                self.document
-                    .rows()
-                    .get(target_line)
-                    .map(|row| row.source.start)
+                let source = &self.document.rows().get(target_line)?.source;
+                self.flows
+                    .iter()
+                    .find_map(|record| record.layout.source_near(px(desired), source))
+                    .or(Some(source.start))
             })
             .unwrap_or(0);
 
@@ -486,7 +625,7 @@ impl MarkdownView {
             return;
         }
 
-        let line = self.document.text().line_of(self.editor.caret);
+        let line = self.document.line_of(self.editor.caret);
         if let Some(row) = self.document.rows().get(line)
             && row.kind == RowKind::ListItem
             && let Some(prefix) = self.list_prefix(row)
@@ -509,7 +648,7 @@ impl MarkdownView {
             return;
         }
 
-        let line = self.document.text().line_of(self.editor.caret);
+        let line = self.document.line_of(self.editor.caret);
         let Some(row) = self.document.rows().get(line) else {
             return;
         };
@@ -565,7 +704,7 @@ impl MarkdownView {
         cx.notify();
     }
 
-    fn toggle_task(&mut self, row: usize, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_task(&mut self, row: usize, cx: &mut Context<Self>) {
         if self.read_only.is_some() {
             return;
         }
@@ -763,7 +902,7 @@ impl EntityInputHandler for MarkdownView {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<gpui::Pixels>> {
         let offset = editor::offset_from_utf16(self.document.source(), range_utf16.start);
-        let row = self.document.text().line_of(offset);
+        let row = self.document.line_of(offset);
 
         if let Some(record) = self.row_layouts.get(&row) {
             let display = row_display_offset(self, row, offset);
@@ -812,7 +951,7 @@ impl EntityInputHandler for MarkdownView {
 
     fn character_index_for_point(
         &mut self,
-        position: Point<gpui::Pixels>,
+        position: Point<Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
@@ -822,203 +961,12 @@ impl EntityInputHandler for MarkdownView {
 }
 
 impl MarkdownView {
-    fn row_element(
-        &self,
-        entity: Entity<MarkdownView>,
-        index: usize,
-        focused: bool,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let row = &self.document.rows()[index];
-        let base = base_style(row);
-
-        if row.kind == RowKind::Rule {
-            return div()
-                .w_full()
-                .py(px(8.0))
-                .child(div().w_full().h(px(1.0)).bg(theme::border()))
-                .into_any_element();
-        }
-
-        if matches!(row.kind, RowKind::TableRow { .. } | RowKind::TableDelimiter) {
-            return div().into_any_element();
-        }
-
-        // A line that only carried opening or closing HTML tags is syntax, not
-        // content. Collapsing it keeps a run of `<p>` wrappers from adding
-        // blank lines to the page; the active block still reveals the tag.
-        if row.kind == RowKind::Html
-            && self.active_block != Some(row.block)
-            && row.text.trim().is_empty()
-        {
-            return div().into_any_element();
-        }
-
-        let align = match row.alignment {
-            Alignment::Center => TextAlign::Center,
-            Alignment::Right => TextAlign::Right,
-            _ => TextAlign::Left,
-        };
-
-        let block = self.document.block(row.block);
-        let is_first_in_block = block
-            .map(|block| block.rows.start == index)
-            .unwrap_or(false);
-        let is_last_in_block = block
-            .map(|block| block.rows.end.saturating_sub(1) == index)
-            .unwrap_or(false);
-
-        let mut container = div()
-            .debug_selector({
-                let selector = format!("md-row-{index}");
-                move || selector
-            })
-            .flex()
-            .flex_row()
-            .items_start()
-            .w_full()
-            .min_h(px(base.line_height()))
-            .when(row.quote_depth > 0, |element| {
-                element
-                    .border_l(px((row.quote_depth.min(4) as f32) * 2.0))
-                    .border_color(theme::quote_bar())
-                    .pl_3()
-            })
-            .when(
-                row.list_depth > 0 && self.active_block != Some(row.block),
-                |element| element.pl(px(row.list_depth as f32 * 16.0)),
-            )
-            .when(matches!(row.kind, RowKind::Heading(_)), |element| {
-                let level = match row.kind {
-                    RowKind::Heading(level) => level,
-                    _ => 1,
-                };
-                element.pt(px(match level {
-                    1 => 16.0,
-                    2 => 12.0,
-                    3 => 8.0,
-                    _ => 5.0,
-                }))
-            })
-            .when(
-                matches!(row.kind, RowKind::Code | RowKind::Fence),
-                |element| {
-                    element
-                        .bg(theme::code_surface())
-                        .px_3()
-                        .when(is_first_in_block, |element| element.rounded_t_sm())
-                        .when(is_last_in_block, |element| element.rounded_b_sm())
-                },
-            )
-            .when(
-                matches!(row.kind, RowKind::Paragraph | RowKind::ListItem),
-                |element| element.pb(px(3.0)),
-            );
-
-        if let Some(marker) = &row.list {
-            // The active block shows its source, marker included, so the
-            // gutter stays empty to avoid drawing the bullet twice. A task's
-            // checkbox is the exception: it is a control, not punctuation.
-            let label = if row.task.is_some() || self.active_block == Some(row.block) {
-                String::new()
-            } else if marker.ordered {
-                format!("{}.", marker.number.unwrap_or(1))
-            } else {
-                "\u{2022}".to_string()
-            };
-            let mut gutter = div()
-                .w(px(PREFIX_WIDTH))
-                .flex_shrink_0()
-                .flex()
-                .justify_end()
-                .pr_2()
-                .text_color(theme::text_muted())
-                .text_sm()
-                .child(label);
-
-            if let Some(checked) = row.task {
-                let toggle = div()
-                    .debug_selector({
-                        let selector = format!("md-task-{index}");
-                        move || selector
-                    })
-                    .w(px(14.0))
-                    .h(px(14.0))
-                    .mt(px(3.0))
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(theme::text_muted())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .when(checked, |element| {
-                        element.bg(theme::accent()).text_color(theme::background())
-                    })
-                    .child(if checked { "\u{2713}" } else { "" })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _event, _window, cx| this.toggle_task(index, cx)),
-                    );
-                gutter = gutter.child(toggle);
-            }
-
-            container = container.child(gutter);
-        } else if row.task.is_some() || row.list_depth > 0 {
-            container = container.child(div().w(px(PREFIX_WIDTH)).flex_shrink_0());
-        }
-
-        let visual = row_visual(self, index, focused);
-        let shaped = ShapedTextElement::new(
-            entity,
-            TextKey::Row(index),
-            visual.text,
-            visual.runs,
-            visual.font_size,
-            visual.line_height,
-            visual.caret,
-            align,
-        );
-
-        let mut content = div().flex_1().min_w(px(0.0));
-
-        if let Some(image) = &row.image {
-            content = content.child(image_element(image));
-        }
-
-        if row.image.is_some() && self.active_block != Some(row.block) {
-            container = container.child(content);
-        } else {
-            container = container.child(content.child(shaped));
-        }
-
-        container
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.on_row_mouse_down(index, event, window, cx)
-                }),
-            )
-            .into_any_element()
-    }
-
-    fn editor_body(&self, entity: Entity<MarkdownView>, focused: bool, cx: &Context<Self>) -> Div {
-        let mut rows = Vec::with_capacity(self.document.rows().len());
-        let mut index = 0;
-        while index < self.document.rows().len() {
-            let row = &self.document.rows()[index];
-            if matches!(row.kind, RowKind::TableRow { .. } | RowKind::TableDelimiter) {
-                if let Some(block) = self.document.block(row.block)
-                    && block.rows.start == index
-                {
-                    rows.push(table_element(self, entity.clone(), row.block, cx));
-                }
-                index += 1;
-                continue;
-            }
-            rows.push(self.row_element(entity.clone(), index, focused, cx));
-            index += 1;
-        }
+    fn editor_body(&self, focused: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        // Every width on the page follows from this one, which is what lets the
+        // page break lines and size tables before anything is laid out.
+        let width = f32::from(window.viewport_size().width).min(COLUMN_MAX_WIDTH);
+        let content = (width - 2.0 * COLUMN_PADDING).max(80.0);
+        let blocks = page_elements(self, content, focused, window, cx);
 
         div()
             .w_full()
@@ -1026,20 +974,12 @@ impl MarkdownView {
             .flex_col()
             .items_center()
             .py(px(COLUMN_PADDING))
+            .font_family(theme::prose_font())
             .child(
-                div()
-                    .w_full()
-                    .max_w(px(COLUMN_MAX_WIDTH))
-                    .px(px(COLUMN_PADDING))
-                    // Block, not a flex column. Taffy distributes a flex
-                    // column against the viewport's height, so in a document
-                    // taller than the window every row shrank and its wrapped
-                    // text painted over the next one. Opting the rows out of
-                    // shrinking instead makes taffy size each from its text's
-                    // unwrapped width, and nothing wraps. Block layout stacks
-                    // rows at their content height and the column's width.
-                    .block()
-                    .children(rows),
+                // Block, not a flex column. Taffy distributes a flex column
+                // against the viewport's height, so in a document taller than
+                // the window every block would shrink and paint over the next.
+                div().w(px(content)).block().children(blocks),
             )
     }
 
@@ -1089,7 +1029,7 @@ impl MarkdownView {
     }
 
     fn status_strip(&self) -> Div {
-        let line = self.document.text().line_of(self.editor.caret) + 1;
+        let line = self.document.line_of(self.editor.caret) + 1;
         let column = self.document.text().column_of(self.editor.caret) + 1;
         let dirty = self.document.is_dirty();
 
@@ -1153,6 +1093,7 @@ impl Render for MarkdownView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.row_layouts.clear();
         self.cell_layouts.clear();
+        self.flows.clear();
 
         let focused = self.focus_handle.is_focused(window);
         let entity = cx.entity();
@@ -1220,7 +1161,8 @@ impl Render for MarkdownView {
                 .min_h(px(0.0))
                 .overflow_scroll()
                 .track_scroll(&self.scroll)
-                .child(self.editor_body(entity, focused, cx))
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::on_page_mouse_down))
+                .child(self.editor_body(focused, window, cx))
                 .into_any_element()
         };
 
@@ -1537,6 +1479,7 @@ impl Element for InputBridgeElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::markdown_row::row_visual;
     use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
     use std::path::Path;
 
@@ -1648,11 +1591,20 @@ mod tests {
         );
     }
 
-    /// A document taller than the window must scroll, not squeeze its rows.
-    /// Each row's shaped text has to fit inside the row, or wrapped lines are
-    /// painted on top of the row that follows.
+    /// Every flow the last frame painted, top to bottom.
+    fn painted(cx: &mut VisualTestContext, view: &Entity<MarkdownView>) -> Vec<FlowRecord> {
+        cx.update(|_window, app| {
+            let mut flows = view.read(app).flows.clone();
+            flows.sort_by_key(|record| i64::from(f32::from(record.bounds.top()) as i32));
+            flows
+        })
+    }
+
+    /// A document taller than the window must scroll, not squeeze its blocks.
+    /// Each block's shaped text has to fit inside the block, or wrapped lines
+    /// are painted on top of the block that follows.
     #[gpui::test]
-    fn wrapped_rows_keep_their_height_in_a_long_document(cx: &mut TestAppContext) {
+    fn wrapped_blocks_keep_their_height_in_a_long_document(cx: &mut TestAppContext) {
         // The test platform's shaper gives every glyph a narrow fixed advance,
         // so the sentence repeats until it wraps in the test window as well.
         let sentence = "A list item long enough to wrap onto several lines once it is \
@@ -1663,56 +1615,184 @@ mod tests {
         draw(cx);
 
         let window_height = cx.update(|window, _app| window.viewport_size().height);
-        let records = cx.update(|_window, app| {
-            let mut records: Vec<_> = view
-                .read(app)
-                .row_layouts
-                .iter()
-                .map(|(index, record)| {
-                    (*index, record.bounds, record.line.size(record.line_height))
-                })
-                .collect();
-            records.sort_by_key(|(index, _, _)| *index);
-            records
-        });
-        let bottom = records
-            .last()
-            .map(|(_, bounds, _)| bounds.bottom())
-            .unwrap();
+        let records = painted(cx, &view);
+        let bottom = records.last().map(|record| record.bounds.bottom()).unwrap();
         assert!(
             bottom > window_height,
             "the document should be taller than the window ({bottom:?} <= {window_height:?})"
         );
 
-        // Keeping the height must not cost the wrapping: a row sized from its
+        // Keeping the height must not cost the wrapping: a block sized from its
         // text's unwrapped width runs past the column on a single line.
-        for (index, bounds, shaped) in &records {
+        let mut wrapped = 0;
+        for record in &records {
             assert!(
-                shaped.width <= bounds.size.width + px(1.0),
-                "row {index}'s text is {:?} wide in a {:?} row",
-                shaped.width,
-                bounds.size.width
+                record.layout.right_edge() <= record.layout.width + 1.0,
+                "text reaches {} in a block {} wide",
+                record.layout.right_edge(),
+                record.layout.width
             );
+            wrapped += usize::from(record.layout.line_count() > 1);
         }
-        let wrapped = cx.update(|_window, app| {
-            view.read(app)
-                .row_layouts
-                .values()
-                .filter(|record| !record.line.wrap_boundaries().is_empty())
-                .count()
-        });
-        assert!(wrapped >= 40, "only {wrapped} rows wrapped");
+        assert!(wrapped >= 40, "only {wrapped} items wrapped");
 
         for pair in records.windows(2) {
-            let (index, bounds, shaped) = pair[0];
-            let (_, next, _) = pair[1];
             assert!(
-                bounds.top() + shaped.height <= next.top() + px(1.0),
-                "row {index}'s text ends at {:?} but the next row starts at {:?}",
-                bounds.top() + shaped.height,
-                next.top()
+                pair[0].bounds.top() + px(pair[0].layout.height) <= pair[1].bounds.top() + px(1.0),
+                "text ends at {:?} but the next block starts at {:?}",
+                pair[0].bounds.top() + px(pair[0].layout.height),
+                pair[1].bounds.top()
             );
         }
+    }
+
+    /// Blocks far below the window are left blank, and the blank space has to
+    /// be exactly as tall as the block, or the page jumps while scrolling.
+    #[gpui::test]
+    fn a_block_out_of_sight_keeps_its_height(cx: &mut TestAppContext) {
+        let paragraph = "Words that fill a line. ".repeat(60);
+        let source = format!("{paragraph}\n\n").repeat(60);
+        let (view, cx) = view(cx, &source);
+        cx.update(|_window, app| view.read(app).page_cache.borrow_mut().forget_heights());
+        draw(cx);
+        let height = cx.update(|_window, app| view.read(app).scroll.max_offset().height);
+        let everything = painted(cx, &view).len();
+        assert_eq!(everything, 60, "blocks of unknown height are all drawn");
+
+        draw(cx);
+        let kept = cx.update(|_window, app| view.read(app).scroll.max_offset().height);
+
+        assert!(
+            painted(cx, &view).len() < everything,
+            "blocks outside the window are skipped"
+        );
+        assert!(
+            (kept - height).abs() < px(1.0),
+            "{height:?} became {kept:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn images_in_a_paragraph_share_a_line(cx: &mut TestAppContext) {
+        let badge = "[![b](missing-badge.svg)](https://example.com)";
+        let (view, cx) = view(cx, &format!("{badge}\n{badge} {badge}\n"));
+        draw(cx);
+
+        let flows = painted(cx, &view);
+        assert_eq!(flows.len(), 1);
+        assert_eq!(flows[0].layout.line_count(), 1);
+    }
+
+    #[gpui::test]
+    fn clicking_a_summary_opens_and_closes_its_section(cx: &mut TestAppContext) {
+        let source = "<details>\n<summary>More</summary>\n\nHidden text\n\n</details>\n";
+        let (view, cx) = view(cx, source);
+        draw(cx);
+        assert_eq!(painted(cx, &view).len(), 1, "only the summary is drawn");
+
+        click(cx, "md-details-0");
+        draw(cx);
+        assert_eq!(painted(cx, &view).len(), 2, "the section is open");
+
+        click(cx, "md-details-0");
+        draw(cx);
+        assert_eq!(painted(cx, &view).len(), 1, "the section is closed again");
+        assert_eq!(text(cx, &view), source, "opening a section is not an edit");
+        assert!(!cx.update(|_window, app| view.read(app).is_dirty()));
+    }
+
+    #[gpui::test]
+    fn an_open_section_stays_open_while_text_above_it_is_typed(cx: &mut TestAppContext) {
+        let source = "Top\n\n<details>\n<summary>More</summary>\n\nHidden text\n\n</details>\n";
+        let (view, cx) = view(cx, source);
+        draw(cx);
+        click(cx, "md-details-2");
+        draw(cx);
+        assert_eq!(painted(cx, &view).len(), 3, "the section is open");
+
+        put_caret(cx, &view, 3);
+        cx.simulate_input("most");
+        draw(cx);
+        assert!(text(cx, &view).starts_with("Topmost\n"));
+        assert_eq!(
+            painted(cx, &view).len(),
+            2,
+            "the summary and its text, with the line being typed drawn as source"
+        );
+    }
+
+    /// The title of an alert takes room, so losing it moves everything below.
+    #[gpui::test]
+    fn editing_in_an_alert_keeps_its_title(cx: &mut TestAppContext) {
+        let (view, cx) = view(cx, "> [!TIP]\n> # One\n> two\n\nend\n");
+        draw(cx);
+        let end = |cx: &mut VisualTestContext| painted(cx, &view).last().unwrap().bounds.top();
+        let before = end(cx);
+
+        put_caret(cx, &view, 20);
+        draw(cx);
+        let moved = f32::from(end(cx) - before).abs();
+        assert!(moved < 16.0, "the text below moved by {moved}");
+    }
+
+    /// The caret has to land in the word under the pointer even though the
+    /// markers before it are not drawn.
+    #[gpui::test]
+    fn a_click_past_hidden_markers_lands_in_the_word_under_it(cx: &mut TestAppContext) {
+        let source = "**bold** and `code` then [link](https://example.com) end\n";
+        let (view, cx) = view(cx, source);
+        draw(cx);
+        let record = painted(cx, &view).remove(0);
+
+        for word in ["bold", "and", "code", "then", "link", "end"] {
+            let start = source.find(word).unwrap();
+            let middle = start + word.len() / 2;
+            let position = record
+                .layout
+                .position_of(middle)
+                .expect("the word is drawn");
+            let hit = record.layout.source_for_point(position);
+            assert_eq!(hit, Some(middle), "a click on {word:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_click_in_empty_space_goes_to_the_nearest_text(cx: &mut TestAppContext) {
+        let (view, cx) = view(cx, "First\n\nSecond\n");
+        draw(cx);
+        let last = painted(cx, &view).last().unwrap().bounds;
+        let click_at = |cx: &mut VisualTestContext, position| {
+            cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+            cx.update(|_window, app| view.read(app).editor.caret)
+        };
+
+        let below = point(last.right() - px(2.0), last.bottom() + px(200.0));
+        assert_eq!(click_at(cx, below), 13, "the end of the last line");
+
+        draw(cx);
+        let first = painted(cx, &view)[0].bounds;
+        let above = point(first.left() + px(1.0), first.top() - px(10.0));
+        assert_eq!(click_at(cx, above), 0, "the start of the first line");
+    }
+
+    #[gpui::test]
+    fn the_active_block_is_drawn_as_source_and_the_others_are_not(cx: &mut TestAppContext) {
+        let (view, cx) = view(cx, "First **one**\n\nSecond **two**\n");
+        draw(cx);
+        assert_eq!(painted(cx, &view).len(), 2);
+
+        click(cx, "md-row-2");
+        draw(cx);
+
+        let (flows, rows) = cx.update(|_window, app| {
+            let view = view.read(app);
+            let mut rows: Vec<usize> = view.row_layouts.keys().copied().collect();
+            rows.sort();
+            (view.flows.len(), rows)
+        });
+        assert_eq!(flows, 1, "the first paragraph is still rendered");
+        assert_eq!(rows, [2], "the second shows its source line");
     }
 
     #[gpui::test]
@@ -1809,7 +1889,13 @@ mod tests {
         let source = "| a | b |\n| --- | --- |\n| c | d |\n";
         let (view, cx) = view(cx, source);
         draw(cx);
-        click(cx, "table-cell-0-1-1");
+        // Past the letter, so the caret goes after it.
+        let bounds = cx
+            .debug_bounds("table-cell-0-1-1")
+            .expect("the cell is drawn");
+        let position = point(bounds.right() - px(4.0), bounds.center().y);
+        cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
 
         assert_eq!(
             cx.update(|_window, app| view.read(app).cell),

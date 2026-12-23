@@ -59,11 +59,22 @@ struct UndoStep {
     kind: EditKind,
 }
 
+fn line_starts(text: &str) -> Vec<usize> {
+    let newlines = text.bytes().enumerate().filter(|(_, byte)| *byte == b'\n');
+    std::iter::once(0)
+        .chain(newlines.map(|(offset, _)| offset + 1))
+        .collect()
+}
+
 /// An editable text document loaded from disk.
 #[derive(Debug, Clone)]
 pub struct TextDocument {
     path: PathBuf,
     text: String,
+    /// Where each line begins, kept in step with `text` by [`Self::splice`].
+    /// Lines are looked up for every part of a document that is drawn, so
+    /// counting newlines each time would make long files unusable.
+    line_starts: Vec<usize>,
     line_ending: LineEnding,
     bom: bool,
     lossy: bool,
@@ -112,6 +123,7 @@ impl TextDocument {
 
         Ok(Self {
             path: PathBuf::from(path),
+            line_starts: line_starts(&text),
             text,
             line_ending,
             bom,
@@ -132,10 +144,12 @@ impl TextDocument {
             Some(rest) => (true, rest),
             None => (false, source),
         };
+        let text = normalize_line_endings(rest);
         Self {
             path: PathBuf::from(path),
             line_ending: detect_line_ending(rest),
-            text: normalize_line_endings(rest),
+            line_starts: line_starts(&text),
+            text,
             bom,
             lossy: false,
             dirty: false,
@@ -195,53 +209,40 @@ impl TextDocument {
         &self.text[range]
     }
 
+    /// Replace a range of the text. Every change goes through here.
+    fn splice(&mut self, range: Range<usize>, with: &str) {
+        self.text.replace_range(range, with);
+        self.line_starts = line_starts(&self.text);
+    }
+
     /// How many lines the document has.
     ///
     /// A trailing newline opens an empty final line, which is where the caret
     /// belongs after pressing Enter at the end of a file.
     pub fn line_count(&self) -> usize {
-        self.text.bytes().filter(|byte| *byte == b'\n').count() + 1
+        self.line_starts.len()
     }
 
     /// The byte range of one line, excluding its newline.
     pub fn line_range(&self, line: usize) -> Option<Range<usize>> {
-        if line >= self.line_count() {
-            return None;
-        }
         let start = self.line_start(line)?;
-        let end = self.text[start..]
-            .find('\n')
-            .map(|offset| start + offset)
-            .unwrap_or(self.text.len());
+        let end = self
+            .line_starts
+            .get(line + 1)
+            .map_or(self.text.len(), |next| next - 1);
         Some(start..end)
     }
 
     /// The byte offset where a line begins.
     pub fn line_start(&self, line: usize) -> Option<usize> {
-        if line == 0 {
-            return Some(0);
-        }
-        let mut seen = 0;
-        for (offset, byte) in self.text.bytes().enumerate() {
-            if byte == b'\n' {
-                seen += 1;
-                if seen == line {
-                    return Some(offset + 1);
-                }
-            }
-        }
-        (seen == line).then_some(self.text.len())
+        self.line_starts.get(line).copied()
     }
 
     /// The line a byte offset falls on, counting from zero.
     ///
     /// An offset equal to the document length belongs to the last line.
     pub fn line_of(&self, offset: usize) -> usize {
-        let offset = offset.min(self.text.len());
-        self.text[..offset]
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count()
+        self.line_starts.partition_point(|start| *start <= offset) - 1
     }
 
     /// The byte column of an offset within its line.
@@ -294,7 +295,7 @@ impl TextDocument {
         let range = start..end;
         let removed = self.text[range.clone()].to_string();
 
-        self.text.replace_range(range.clone(), text);
+        self.splice(range.clone(), text);
         let caret_after = self.clamp_offset(caret_after);
         self.dirty = true;
         self.redo.clear();
@@ -399,7 +400,7 @@ impl TextDocument {
     /// Undo the most recent step.
     pub fn undo(&mut self) -> Option<UndoOutcome> {
         let step = self.undo.pop()?;
-        self.text.replace_range(step.range.clone(), &step.removed);
+        self.splice(step.range.clone(), &step.removed);
         let outcome = UndoOutcome {
             range: step.range.start..step.range.start + step.removed.len(),
             caret: step.caret_before,
@@ -413,7 +414,7 @@ impl TextDocument {
     /// Redo the step that was last undone.
     pub fn redo(&mut self) -> Option<UndoOutcome> {
         let step = self.redo.pop()?;
-        self.text.replace_range(step.range.clone(), &step.inserted);
+        self.splice(step.range.clone(), &step.inserted);
         let outcome = UndoOutcome {
             range: step.range.start..step.range.start + step.inserted.len(),
             caret: step.caret_after,

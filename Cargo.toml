@@ -14,8 +14,15 @@ bromine-ui = { path = "crates/bromine-ui" }
 
 anyhow = "1"
 csv = "1.4"
+# GitHub's own shortcode table (`:rocket:`), which Markdown files rely on.
+emojis = "0.9"
 futures = "0.3"
+# The version GPUI decodes images with. The Markdown view decodes its own so it
+# can learn an image's natural size, which GPUI keeps to itself.
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+# The SVG renderer GPUI uses, for the same reason as `image` above.
+resvg = { version = "0.45", default-features = false, features = ["memmap-fonts", "raster-images", "system-fonts", "text"] }
 thiserror = "2"
 unicode-segmentation = "1"
 

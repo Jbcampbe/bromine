@@ -15,6 +15,9 @@ framework).
 - Lint: `cargo clippy --workspace --all-targets -- -D warnings`
 - Generate large fixtures for grid and JSON work: `./scripts/make-large-fixture.sh 200000`
   (writes `large.csv` and a compact one-record-per-line `large.json`)
+- Compare Markdown structure with GitHub's:
+  `./scripts/markdown-parity.py <cache-dir> owner/repo …` (needs a signed-in
+  `gh`; a local file is *sent to GitHub* to be rendered)
 - Regenerate the app icon: `./scripts/make-icon.sh` (needs `rsvg-convert`)
 - Build a local `.app` and dmg: `./scripts/bundle-macos.sh <target-triple> <version> <arch>`
 
@@ -46,6 +49,12 @@ build, or a change to the dependency set or profile, pays the full cost.
 - `crates/bromine-core/` — format engines. Parsing, the table model, sorting,
   searching, writing, the Markdown/plain-text document models with their undo
   history, and `edits.rs`, the table's edit history. **No GPUI dependency.**
+  Markdown is read twice on purpose. `markdown/parse.rs` makes one `Row` per
+  source line, which is what the caret, selection, and table editing work on.
+  `markdown/dom.rs` and `render.rs` make the page GitHub would show, as a tree of
+  `Node`s that each remember their source range. `markdown_page.rs` and
+  `markdown_flow.rs` in `bromine-ui` draw that page, and swap in the source rows
+  for the block being edited.
 - `crates/bromine-ui/` — GPUI views. Depends on `bromine-core` and `gpui`.
 - `crates/bromine/` — the binary. Argument parsing, menu bar, file loading, window setup.
 - `assets/` — `icon.svg` (the icon source) and the committed `AppIcon.icns`.
@@ -295,6 +304,14 @@ them after an upgrade.
   until `cx.set_http_client(...)` supplies a real client. The binary does this
   in `crates/bromine/src/http.rs` with a blocking `reqwest` client; the request
   runs on its own thread so a slow host cannot stall the UI executor.
+- **A covered window stops drawing.** The display link pauses when macOS reports
+  the window as occluded, so a screenshot of one behind another window shows its
+  last frame, with images missing that have long since loaded. Uncover it before
+  concluding that something does not render.
+- **The system font does not fall back the way a browser does.** A heavy check
+  mark (U+2714) and its kin are drawn as text here and as emoji on GitHub.
+  `ShapedGlyph::is_emoji` says what the shaper chose; `EMOJI_SYMBOLS` in
+  `markdown_flow.rs` lists the ones that have to be asked for.
 - **`uniform_list` needs a `UniformListScrollHandle`.** Its `track_scroll` will
   not take a plain `ScrollHandle`, so the read-only Markdown fallback lets the
   list own its scrolling rather than trying to drive it.
@@ -379,6 +396,9 @@ Rules that keep this working:
   rather than returning a bare string.
 - Views never mutate a `Table` directly during render. State lives on the view
   entity and is changed in event handlers, which then call `cx.notify()`.
+- Look lines up through `TextDocument::line_of` and `line_range`, which use an
+  index. Anything that scans the document, or every block, once per line makes a
+  long README take a second per keystroke.
 - Sorting and searching never move data. `RowView` holds row *indices*, so an
   edit always targets a stable table index. Keep it that way.
 - JSON is shown as lines, not a tree, and formatting never reorders keys:

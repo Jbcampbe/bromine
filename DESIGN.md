@@ -41,6 +41,9 @@ everywhere. Views must not inline raw colors.
 | `code_surface` | Inline code and fenced blocks in the Markdown view |
 | `quote_bar` | The vertical rule beside a blockquote |
 | `image_placeholder` | The box standing in for an image that cannot be shown |
+| `highlight` | Text marked with `<mark>` in the Markdown view |
+| `code_token` | Keywords, strings, comments, and the like in a fenced block |
+| `alert` | The bar, icon, and title of a GitHub alert, one colour per kind |
 
 Add a token rather than a one-off colour. If a colour appears twice in views and
 is not a token, it should be one.
@@ -210,10 +213,17 @@ written back.
 ## The Markdown view
 
 Markdown is a writing surface, and it should feel like Bear rather than like a
-word processor with a toolbar.
+word processor with a toolbar. What it shows is what GitHub shows: a README
+should look the same here as on its repository page.
 
-- **One column, about 720 px wide, centred.** Long prose lines are hard to
-  track; the margin is doing work, not decoration.
+- **GitHub is the specification.** Sizes, margins, line breaks, table widths,
+  and which HTML survives are GitHub's, found by measuring its pages rather than
+  chosen by eye. When something looks off, compare it with GitHub before
+  adjusting it; `scripts/markdown-parity.py` does that for the structure. Colours
+  are the exception, and stay this app's own.
+- **One column, 830 px of text, centred.** That is the width of a README on a
+  repository page, so lines and rows of badges break where their author saw them
+  break.
 - **The source is the truth.** Every edit reparses the document, so row N stays
   line N and a click can always be turned back into a byte offset.
 - **Markers are hidden until the block is active.** A paragraph reads as prose;
@@ -229,20 +239,19 @@ word processor with a toolbar.
 - **A table is a grid, and the pipes are never shown.** Alignment lives in a
   toolbar above the active table, not in the delimiter row. Cell edits are
   clamped to the cell's own source range, so typing cannot eat a pipe.
-- **Images are blocks.** A local path resolves relative to the Markdown file;
-  `http` and `https` go through the shared image loader. A missing or failed
-  image leaves a bordered placeholder with the alt text and the destination,
-  because a blank hole says less than an explanation. A local path is handed to
-  the loader as a path, never as a string: GPUI treats a non-URI string as an
-  embedded resource and would silently look in the app bundle.
-- **HTML is content, not chrome.** GitHub accepts raw HTML in Markdown, and
-  README files use it for centred headers, badges, and images. Tags become gaps
-  in the source map, their contents become ordinary styled runs, and only the
-  tags that change layout (`p`, `div`, headings, `hr`, `br`, `img`) affect the
-  row. Script and style contents are dropped rather than shown as prose. It is
-  a sanitized subset, not a browser: `<details>` keeps its text but does not
-  collapse, and a bare URL stays plain text rather than becoming a GFM
-  autolink.
+- **Images are part of the line.** Badges sit side by side and wrap like words,
+  `align="right"` makes text flow around a picture, and GIFs play. A local path
+  resolves relative to the Markdown file; `http` and `https` go through the
+  app's image loader. An image that cannot be shown leaves its alt text in a
+  bordered box, because a blank hole says less than an explanation.
+- **HTML is content, not chrome.** Markdown and the HTML inside it are read into
+  one tree, as a browser would, so a `<div align="center">` centres the Markdown
+  within it and a `<details>` opens and closes. It is GitHub's sanitized subset
+  and not a browser: a `<script>` is shown as text and never run, and a link
+  with an unsafe scheme loses its target.
+- **Editing one line does not move the others.** The block with the caret swaps
+  its formatting for its source; an alert keeps its title and an open section
+  stays open while text near them is typed.
 - **A very large file is read only.** Past 2 MB or 20,000 rows the view falls
   back to monospace lines and says why. An instant, honest refusal is better
   than a window that freezes while it shapes the file.

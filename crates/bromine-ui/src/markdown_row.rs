@@ -61,11 +61,11 @@ impl BaseStyle {
     pub fn heading(level: u8) -> Self {
         let font_size = match level {
             1 => 32.0,
-            2 => 27.0,
-            3 => 23.0,
-            4 => 20.0,
-            5 => 18.0,
-            _ => 16.0,
+            2 => 24.0,
+            3 => 20.0,
+            4 => 16.0,
+            5 => 14.0,
+            _ => 13.6,
         };
         Self {
             font_size,
