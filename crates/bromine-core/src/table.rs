@@ -159,6 +159,16 @@ impl Table {
         Ok(())
     }
 
+    /// Rename one column and return the name it had.
+    pub fn set_header(&mut self, column: usize, name: String) -> Result<String, CoreError> {
+        let columns = self.headers.len();
+        let header = self
+            .headers
+            .get_mut(column)
+            .ok_or(CoreError::NoSuchColumn { column, columns })?;
+        Ok(std::mem::replace(header, name))
+    }
+
     /// Append an empty row, extending every existing row if it is wider.
     pub fn push_empty_row(&mut self) -> usize {
         let width = self.column_count();
@@ -280,11 +290,106 @@ impl Table {
         index
     }
 
+    /// Insert a block of rows starting at `index`, clamped to the table's end.
+    ///
+    /// Returns the index the first row landed at.
+    pub fn insert_rows(&mut self, index: usize, rows: Vec<Vec<String>>) -> usize {
+        let index = index.min(self.rows.len());
+        self.rows.splice(index..index, rows);
+        index
+    }
+
+    /// Remove the rows at `indices`, which must be sorted and unique.
+    ///
+    /// One pass whatever the count: removing them one at a time would shift the
+    /// rest of the file once per row. Nothing is removed when any index is out
+    /// of range.
+    pub fn remove_rows(&mut self, indices: &[usize]) -> Result<Vec<Vec<String>>, CoreError> {
+        debug_assert!(indices.windows(2).all(|pair| pair[0] < pair[1]));
+        let rows = self.rows.len();
+        if let Some(&row) = indices.iter().find(|&&row| row >= rows) {
+            return Err(CoreError::NoSuchRow { row, rows });
+        }
+        let mut removed = Vec::with_capacity(indices.len());
+        let mut kept = Vec::with_capacity(rows - indices.len());
+        let mut next = indices.iter().peekable();
+        for (index, row) in std::mem::take(&mut self.rows).into_iter().enumerate() {
+            if next.next_if(|&&target| target == index).is_some() {
+                removed.push(row);
+            } else {
+                kept.push(row);
+            }
+        }
+        self.rows = kept;
+        Ok(removed)
+    }
+
+    /// The inverse of [`Self::remove_rows`]: each row goes back to its index.
+    pub fn restore_rows(&mut self, indices: &[usize], removed: Vec<Vec<String>>) {
+        let mut rows = Vec::with_capacity(self.rows.len() + removed.len());
+        let mut kept = std::mem::take(&mut self.rows).into_iter();
+        for (&index, row) in indices.iter().zip(removed) {
+            rows.extend(kept.by_ref().take(index.saturating_sub(rows.len())));
+            rows.push(row);
+        }
+        rows.extend(kept);
+        self.rows = rows;
+    }
+
+    /// Move `count` rows starting at `from` so that the first lands at `to`.
+    ///
+    /// The inverse is the same call with `from` and `to` swapped.
+    pub fn move_rows(&mut self, from: usize, count: usize, to: usize) -> Result<(), CoreError> {
+        let rows = self.rows.len();
+        let last = from.max(to) + count;
+        if last > rows {
+            return Err(CoreError::NoSuchRow {
+                row: last - 1,
+                rows,
+            });
+        }
+        rotate_block(&mut self.rows, from, count, to);
+        Ok(())
+    }
+
+    /// Move `count` columns starting at `from` so that the first lands at `to`.
+    ///
+    /// The inverse is the same call with `from` and `to` swapped.
+    pub fn move_columns(&mut self, from: usize, count: usize, to: usize) -> Result<(), CoreError> {
+        let columns = self.headers.len();
+        let last = from.max(to) + count;
+        if last > columns {
+            return Err(CoreError::NoSuchColumn {
+                column: last - 1,
+                columns,
+            });
+        }
+        rotate_block(&mut self.headers, from, count, to);
+        for row in &mut self.rows {
+            // A short row has no cell for some of these columns. Padding it is
+            // the only way its values can stay under the right names.
+            if row.len() < last {
+                row.resize(columns, String::new());
+            }
+            rotate_block(row, from, count, to);
+        }
+        Ok(())
+    }
+
     /// True when every cell in the row is empty after trimming.
     pub fn row_is_blank(&self, row: usize) -> bool {
         self.rows
             .get(row)
             .is_some_and(|cells| cells.iter().all(|cell| cell.trim().is_empty()))
+    }
+}
+
+/// Slide `count` items from `from` to `to`, keeping everything else in order.
+fn rotate_block<T>(items: &mut [T], from: usize, count: usize, to: usize) {
+    if to < from {
+        items[to..from + count].rotate_right(count);
+    } else {
+        items[from..to + count].rotate_left(count);
     }
 }
 

@@ -92,6 +92,10 @@ hierarchy, not a new scale for the app.
   not be able to throw work away. `Workspace::request_quit` owns that rule so
   the menu item, the key equivalent, and any future dock menu share it.
 - A search bar, kept minimal: one field and a match count.
+- A find bar under it, only while it is open. The search bar answers "which rows"
+  and hides the rest; the find bar answers "which cell" and hides nothing. It
+  searches and replaces only in the rows the filter shows, so a replacement never
+  touches something the user cannot see.
 - The grid, which takes all remaining space and scrolls in both directions. Its
   header row scrolls sideways with the rows and stays put vertically.
 - One axis per gesture. A trackpad reports both axes in the same event, and a
@@ -116,26 +120,42 @@ hierarchy, not a new scale for the app.
 - An error strip, under the tab strip, only when opening a file failed. It is
   dismissable and never covers the grid.
 - Column widths are measured from the content a column holds: the widest value
-  in it, or its header if that is wider. Widths are computed once when a file
-  opens, never per frame, and clamped to 56–420 px so a single pathological
+  in it, or its header if that is wider. Widths are computed when a file opens
+  and after an edit, never per frame, and clamped to 56–420 px so a single pathological
   value cannot crowd out every other column. A table wider than the window
   scrolls sideways rather than squeezing columns below their measured width.
+- Dragging a header's right edge overrides the measured width until a double
+  click on the edge fits it again. A dragged width belongs to the column, so it
+  follows the column when others are added, removed, or moved around it.
 
 ## Marking, copying, and editing
 
-- A mark is one cell, one row, or one column. Clicking a cell marks it, clicking
-  a row number marks that row, clicking a letter marks that column, and the
-  arrow keys move the mark one cell at a time. There is exactly one mark, never
-  a multi-cell range: a range needs a modifier or a drag, and either one should
-  arrive with a visible reason.
-- A marked row or column is washed with `selection`. The one cell that was
-  clicked gets `selection_strong`, and the letter above it and the number beside
+- A mark is a block of cells, a run of rows, or a run of columns. Clicking a cell
+  marks it, clicking a row number marks that row, clicking a letter marks that
+  column, and the arrow keys move the mark one cell at a time. Dragging, a Shift
+  click, or Shift with an arrow key stretches the mark from where it began. There
+  is exactly one mark, never several apart from each other, and the status strip
+  gives its size once it is more than one cell.
+- The marked cells are washed with `selection`. The one cell the mark began
+  at gets `selection_strong`, and the letter above it and the number beside
   it turn `accent`, so a mark inside a wide row still says where it started.
 - Cmd+C copies the mark as text: a cell as its value, a row as tab-separated
   values, a column as one value per line. Tab and newline are the shapes a
   spreadsheet and a text editor paste back into place. With a cell open it copies
   the selected part of that value instead, because a caret's selection outranks
   the mark.
+- With a mark and no cell open, the keyboard acts on the whole mark: cut, paste,
+  clear, fill, and adding, removing, duplicating, and moving rows and columns.
+  Each is one undo step. Letters and digits still filter, so Backspace has two
+  jobs: it empties the mark, and edits the filter when there is none. Typing a
+  filter drops the mark, so the two never compete.
+- A paste repeats only when the mark is a whole number of blocks tall or wide.
+  Past the last row or column it adds what it needs instead of dropping values.
+- Rows move only in file order. In a sorted or filtered view the row next door on
+  screen is not the row next door in the file, so the grid says so and refuses.
+- One click on a column name sorts by it and a double click renames it, putting
+  back the sort the first click changed. The name is a draft until it is
+  committed, by the same gestures that commit a cell.
 - Sorting or filtering drops the mark, because a position stops naming the same
   row the moment the order or the filter changes.
 - A cell is edited in place. Double-clicking it, or marking it and pressing
@@ -149,15 +169,15 @@ hierarchy, not a new scale for the app.
   strip names it (`D7`), because the value under the caret says nothing about
   where in the file it lives. The name is the same row and column the header and
   gutter light up.
-- A cell holds one line. A paste or composition that contains a line break or a
-  tab is refused whole and explained in the strip, rather than being flattened
+- A cell holds one line while it is open. A paste or composition that contains a
+  line break or a tab is refused whole and explained in the strip, rather than being flattened
   into something the file never contained.
 - Undo covers the grid, not just its cells. Typing, adding a row, and removing a
   column share one history, because "undo" means the last thing that happened,
   not the last thing that happened in the current category. Typing and runs of
   backspace coalesce; moving the caret, switching cells, and committing start a
   new step. Cancelling an edit leaves no step behind.
-- A new row lands below the marked row, or at the end of the file when nothing
+- A new row lands below the marked row in the file, whatever the sort, or at the end of the file when nothing
   is marked. A new column lands to the right of the marked column, or at the
   right edge. Every edit is resolved against the table through the view, so a
   row removed from a filtered view removes the row the user is looking at.

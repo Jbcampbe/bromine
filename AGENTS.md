@@ -176,9 +176,14 @@ them after an upgrade.
   content's height.** Marking it `.min_h(px(0.0))` does not help. When the
   geometry has to be exact regardless, position the child with
   `.absolute().top(..).bottom(..).left(..).right(..)` instead.
-- **There is no text field widget.** A real editable field needs
-  `EntityInputHandler` plus `window.handle_input(...)` during paint. Until that
-  exists, the search box is driven by raw `KeyDownEvent.keystroke.key_char`.
+- **There is no text field widget in GPUI.** Ours is `TextField` in
+  `text_field.rs`: one line, its own entity and focus handle, reporting through
+  `TextFieldEvent`. Use it for any new field. A key it does not handle still
+  bubbles to the view around it, so that view's `on_key_down` must return early
+  unless its own focus handle is the focused one. A real editable field needs
+  `EntityInputHandler` plus `window.handle_input(...)` during paint. The
+  grid's filter box is not one: it is driven by raw
+  `KeyDownEvent.keystroke.key_char`, so typing filters without a click.
 - **Keyboard events follow focus.** Nothing in `on_key_down` fires unless the
   element carrying `.track_focus(&handle)` has been focused. The *child* has to
   call `track_focus`; a parent cannot do it on the child's behalf. Focusing a
@@ -389,6 +394,15 @@ Rules that keep this working:
   `opt-level = 3`, so a GUI frame is usable without a release build. That setting
   is also why cold builds are slow; do not lower it to speed up the first build
   without measuring the frame rate first.
+- The CSV grid is split by concern: `csv_grid.rs` holds the state, the cell
+  editor, and rendering; `csv_grid/selection.rs` the mark; `bulk.rs` edits on the
+  whole mark; `columns.rs` renaming and resizing; `find_bar.rs` find and replace.
+  The edits themselves are in core (`block.rs`, `find.rs`, `edits.rs`).
+- Anything the grid keeps per column (a dragged width, the sort) has to move with
+  the column. After a table edit call `after_structure_change`, which follows
+  columns through the history step; never patch an index by hand.
+- A command that needs several edits uses `TableEdits::transaction`, so it is one
+  undo step and reverts itself when any part fails.
 - All text editing goes through `crates/bromine-ui/src/editor.rs` and its
   `TextBuffer` trait, which `TextDocument`, the Markdown model, and the CSV
   grid's one-cell `CellBuffer` all implement. Views supply layout, click mapping,

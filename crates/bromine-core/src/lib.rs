@@ -13,18 +13,22 @@
 //!   [`Table`]. Sorting and searching never reorder the underlying rows, so an
 //!   edit always targets a stable absolute row index.
 
+mod block;
 mod csv;
 mod edits;
 mod error;
+mod find;
 mod json;
 mod markdown;
 mod table;
 mod text;
 mod view;
 
+pub use block::{Pasted, clear_block, copy_block, fill_down, fill_right, parse_block, paste_block};
 pub use csv::{CsvDocument, load_csv, parse_csv};
 pub use edits::{CaretMove, EditOutcome, StepId, TableEdits};
 pub use error::CoreError;
+pub use find::{Needle, count_matches, find_next, replace_all};
 pub use json::{JsonDocument, load_json, parse_json};
 pub use markdown::{
     Alignment, Block, BlockId, BlockKind, CellEdit, CellPosition, ImageInfo, ImageLocation,

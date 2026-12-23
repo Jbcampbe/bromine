@@ -66,7 +66,7 @@ impl TabView {
     /// Whether this tab has edits that are not on disk yet.
     fn is_dirty(&self, cx: &App) -> bool {
         match self {
-            Self::Csv(grid) => grid.read(cx).is_dirty(),
+            Self::Csv(grid) => grid.read(cx).is_dirty(cx),
             Self::Json(view) => view.read(cx).is_dirty(),
             Self::Text(view) => view.read(cx).is_dirty(),
             Self::Markdown(view) => view.read(cx).is_dirty(),

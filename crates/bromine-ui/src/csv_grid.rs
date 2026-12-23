@@ -11,8 +11,8 @@ use bromine_core::{
 use gpui::{
     App, Bounds, ClipboardItem, Context, Div, ElementId, EntityInputHandler, FocusHandle, Font,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
-    ScrollHandle, ScrollWheelEvent, SharedString, Stateful, StyledText, TextRun, TextSystem,
-    TouchPhase, UTF16Selection, Window, div, font, point, prelude::*, px,
+    ScrollHandle, ScrollWheelEvent, SharedString, Stateful, StyledText, TextSystem, TouchPhase,
+    UTF16Selection, Window, div, font, point, prelude::*, px,
 };
 
 use crate::editor::{self, EditorState, TextBuffer};
@@ -29,28 +29,17 @@ enum Axis {
     Vertical,
 }
 
+use crate::cell_text::{CELL_FONT_SIZE, CellMetrics, clamp_boundary, clamp_range, text_runs};
 use crate::theme;
 
-/// What the user has marked, in Excel's terms.
-///
-/// A row or a column is held as the thing that was clicked rather than as a
-/// range of cells, because that is what copying and the row and column edits
-/// act on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Selection {
-    #[default]
-    None,
-    Cell {
-        position: usize,
-        column: usize,
-    },
-    Row {
-        position: usize,
-    },
-    Column {
-        column: usize,
-    },
-}
+mod bulk;
+mod columns;
+mod find_bar;
+mod selection;
+
+use columns::{HeaderEdit, Resize};
+use find_bar::FindBar;
+use selection::{CellAt, MarkDrag, Selection};
 
 /// Row height in pixels.
 ///
@@ -60,13 +49,6 @@ pub const ROW_HEIGHT: f32 = 24.0;
 
 /// The height of the column header row, in pixels.
 const HEADER_HEIGHT: f32 = 26.0;
-
-/// The font size of cell values, in pixels.
-///
-/// Column widths are measured from text, so the size has to be a number this
-/// module owns rather than one inherited from the rem scale: measuring at one
-/// size and drawing at another would size every column wrong.
-const CELL_FONT_SIZE: f32 = 13.0;
 
 /// Space around cell text: the horizontal padding, the cell border, and enough
 /// slack for the sort indicator so a column does not have to grow when it
@@ -209,67 +191,6 @@ impl editor::TextBuffer for CellBuffer<'_> {
     }
 }
 
-/// Measures cell text the way the grid draws it: one character at a time in the
-/// monospace cell font.
-///
-/// Resolving the font once and reusing the id keeps a per-frame caret
-/// measurement cheap, which is the only measurement an edit session adds.
-struct CellMetrics<'a> {
-    text_system: &'a TextSystem,
-    font_id: gpui::FontId,
-}
-
-impl<'a> CellMetrics<'a> {
-    fn new(text_system: &'a TextSystem) -> Self {
-        let font_id = text_system.resolve_font(&font(theme::monospace()));
-        Self {
-            text_system,
-            font_id,
-        }
-    }
-
-    fn advance(&self, ch: char) -> f32 {
-        let ch = if ch.is_control() { ' ' } else { ch };
-        self.text_system
-            .advance(self.font_id, px(CELL_FONT_SIZE), ch)
-            .map(|size| f32::from(size.width))
-            .unwrap_or(0.0)
-    }
-
-    fn prefix_width(&self, text: &str) -> f32 {
-        text.chars().map(|ch| self.advance(ch)).sum()
-    }
-
-    /// The byte offset nearest the horizontal position `x` inside `text`.
-    fn offset_for_x(&self, text: &str, x: f32) -> usize {
-        let mut edge = 0.0;
-        for (index, ch) in text.char_indices() {
-            let width = self.advance(ch);
-            if x < edge + width / 2.0 {
-                return index;
-            }
-            edge += width;
-        }
-        text.len()
-    }
-}
-
-/// The nearest byte boundary at or before `offset`.
-fn clamp_boundary(text: &str, offset: usize) -> usize {
-    let mut offset = offset.min(text.len());
-    while offset > 0 && !text.is_char_boundary(offset) {
-        offset -= 1;
-    }
-    offset
-}
-
-/// A byte range clamped to the text and to character boundaries.
-fn clamp_range(text: &str, range: Range<usize>) -> Range<usize> {
-    let start = clamp_boundary(text, range.start);
-    let end = clamp_boundary(text, range.end.max(start));
-    start..end
-}
-
 /// The grid owns the parsed document plus a [`RowView`] that decides which rows
 /// are visible and in what order. Nothing here reorders the table itself, so the
 /// row drawn at a given position can always be traced back to a stable table
@@ -282,6 +203,11 @@ pub struct CsvGrid {
     /// column has to show. Measured during render it would be recomputed on
     /// every frame.
     column_widths: Vec<f32>,
+    /// The widths set by dragging, which measuring must not overwrite. One slot
+    /// per column, `None` for a column that still fits its contents.
+    dragged_widths: Vec<Option<f32>>,
+    /// The column edge being dragged, if any.
+    resize: Option<Resize>,
     /// Where the header is scrolled to horizontally. The header only moves on
     /// that axis, so it tracks its own handle.
     header_scroll: ScrollHandle,
@@ -301,6 +227,11 @@ pub struct CsvGrid {
     gutter_scroll: ScrollHandle,
     /// What the user has marked. Copying and the row and column edits read it.
     selection: Selection,
+    /// The mark being dragged out with the pointer, if any.
+    mark_drag: Option<MarkDrag>,
+    /// The sort as it was before the last header click, so a double click can
+    /// put back what its first half changed.
+    sort_before_click: Option<SortKey>,
     /// Undo for every edit this grid has made, cell or structural.
     ///
     /// Dirtiness is derived from its head rather than tracked as a flag, so
@@ -311,6 +242,13 @@ pub struct CsvGrid {
     saved_head: Option<StepId>,
     /// The open cell edit, if any.
     session: Option<CellSession>,
+    /// The open header rename, if any.
+    header_edit: Option<HeaderEdit>,
+    /// The find and replace bar, while it is open.
+    find: Option<FindBar>,
+    /// Take the keyboard back on the next frame, because the field that had it
+    /// was closed by something that could not move the focus itself.
+    refocus: bool,
     /// Why the last keystroke or paste was refused, shown in the status strip.
     notice: Option<SharedString>,
     /// Why the last save did not happen, shown in the status strip.
@@ -327,15 +265,22 @@ impl CsvGrid {
             path,
             document,
             view,
+            dragged_widths: vec![None; column_widths.len()],
             column_widths,
+            resize: None,
             header_scroll: ScrollHandle::new(),
             gesture_axis: None,
             body_scroll: ScrollHandle::new(),
             gutter_scroll: ScrollHandle::new(),
             selection: Selection::None,
+            mark_drag: None,
+            sort_before_click: None,
             edits: TableEdits::default(),
             saved_head: None,
             session: None,
+            header_edit: None,
+            find: None,
+            refocus: false,
             notice: None,
             save_error: None,
             focus_handle: cx.focus_handle(),
@@ -353,8 +298,8 @@ impl CsvGrid {
     }
 
     /// Whether the table has edits that are not on disk yet.
-    pub fn is_dirty(&self) -> bool {
-        self.edits.head() != self.saved_head
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        self.edits.head() != self.saved_head || self.has_header_draft(cx)
     }
 
     /// How many rows survive the current search.
@@ -463,14 +408,16 @@ impl CsvGrid {
             editor: EditorState::new(caret),
             opened_at: self.edits.head(),
         });
-        self.selection = Selection::Cell { position, column };
+        self.selection = Selection::cell(position, column);
+        self.mark_drag = None;
         self.notice = None;
         self.save_error = None;
         cx.notify();
     }
 
-    /// Close the open session, keeping what was typed.
+    /// Close whatever is open, a cell or a header, keeping what was typed.
     fn commit(&mut self, cx: &mut Context<Self>) {
+        self.commit_header(cx);
         let Some(session) = self.session.take() else {
             return;
         };
@@ -478,25 +425,21 @@ impl CsvGrid {
 
         // Only the committed column is measured again: a column that resized
         // as you typed would make the table jump under the caret.
-        if let Some(width) = self.column_widths.get_mut(session.column) {
-            *width = measure_column(&self.document.table, session.column, cx.text_system());
-        }
+        self.measure_again(session.column, cx);
         // The committed value can change which rows match the filter and where
         // they sort, so the view is rebuilt here, never per keystroke.
         self.view.rebuild(&self.document.table);
         self.selection = if session.column < self.column_count() {
             self.view
                 .position_of(session.row)
-                .map(|position| Selection::Cell {
-                    position,
-                    column: session.column,
-                })
+                .map(|position| Selection::cell(position, session.column))
                 .unwrap_or(Selection::None)
         } else {
             Selection::None
         };
         self.notice = None;
         self.save_error = None;
+        self.refresh_matches(cx);
         cx.notify();
     }
 
@@ -511,10 +454,7 @@ impl CsvGrid {
         self.selection = if session.column < self.column_count() {
             self.view
                 .position_of(session.row)
-                .map(|position| Selection::Cell {
-                    position,
-                    column: session.column,
-                })
+                .map(|position| Selection::cell(position, session.column))
                 .unwrap_or(Selection::None)
         } else {
             Selection::None
@@ -532,7 +472,7 @@ impl CsvGrid {
         self.commit(cx);
         // A commit can hide the row behind the filter, and then there is no mark
         // to move and no lie worth telling about where it went.
-        if matches!(self.selection, Selection::Cell { .. }) {
+        if !self.selection.is_none() {
             self.move_selection(dx, dy, cx);
         }
     }
@@ -577,58 +517,6 @@ impl CsvGrid {
         ));
         cx.notify();
         true
-    }
-
-    /// Whether the cell at this position and column is inside the mark.
-    fn cell_is_selected(&self, position: usize, column: usize) -> bool {
-        match self.selection {
-            Selection::None => false,
-            Selection::Cell {
-                position: marked,
-                column: marked_column,
-            } => marked == position && marked_column == column,
-            Selection::Row { position: marked } => marked == position,
-            Selection::Column { column: marked } => marked == column,
-        }
-    }
-
-    /// Whether this is the one cell that was clicked, rather than a cell that
-    /// merely sits inside a marked row or column. The two get different washes
-    /// so the anchor of a highlighted row stays visible.
-    fn cell_is_focused(&self, position: usize, column: usize) -> bool {
-        matches!(
-            self.selection,
-            Selection::Cell {
-                position: marked,
-                column: marked_column,
-            } if marked == position && marked_column == column
-        )
-    }
-
-    /// Mark the row a row number was clicked for.
-    fn mark_row(&mut self, position: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus(window);
-        self.selection = Selection::Row { position };
-        cx.notify();
-    }
-
-    /// Mark the column a letter was clicked for.
-    fn mark_column(&mut self, column: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus(window);
-        self.selection = Selection::Column { column };
-        cx.notify();
-    }
-
-    /// Mark the cell under a click, using the click's window x.
-    ///
-    /// The row owns this rather than each cell: a cell is a plain div, and a few
-    /// hundred extra hitboxes per frame cost more than walking a few widths.
-    fn select_cell_at(&mut self, position: usize, x: Pixels, cx: &mut Context<Self>) {
-        let Some(column) = self.column_at(x) else {
-            return;
-        };
-        self.selection = Selection::Cell { position, column };
-        cx.notify();
     }
 
     /// The column whose band contains a window x, if any.
@@ -854,62 +742,6 @@ impl CsvGrid {
         self.finish_and_move(0, 1, cx);
     }
 
-    /// Move the mark one cell, turning any other kind of mark into a cell.
-    fn move_selection(&mut self, dx: isize, dy: isize, cx: &mut Context<Self>) {
-        let rows = self.view.len();
-        let columns = self.column_count();
-        if rows == 0 || columns == 0 {
-            return;
-        }
-
-        let (position, column) = match self.selection {
-            Selection::Cell { position, column } => (position, column),
-            Selection::Row { position } => (position, 0),
-            Selection::Column { column } => (0, column),
-            Selection::None => (0, 0),
-        };
-
-        self.selection = Selection::Cell {
-            position: (position as isize + dy).clamp(0, rows as isize - 1) as usize,
-            column: (column as isize + dx).clamp(0, columns as isize - 1) as usize,
-        };
-        cx.notify();
-    }
-
-    /// Copy the marked cell, row, or column to the clipboard.
-    ///
-    /// A row goes as tab-separated values and a column as one value per line,
-    /// which is what a spreadsheet or another editor pastes back into shape.
-    fn copy_selection(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = self.selection_text() else {
-            return;
-        };
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-    }
-
-    /// The mark as text, or `None` when nothing is marked.
-    fn selection_text(&self) -> Option<String> {
-        match self.selection {
-            Selection::None => None,
-            Selection::Cell { position, column } => {
-                self.cell_at(position, column).map(str::to_string)
-            }
-            Selection::Row { position } => {
-                let row = self.view.table_row(position)?;
-                let cells = (0..self.column_count())
-                    .map(|column| self.document.table.get(row, column).unwrap_or_default())
-                    .collect::<Vec<_>>();
-                Some(cells.join("\t"))
-            }
-            Selection::Column { column } => {
-                let values = (0..self.view.len())
-                    .filter_map(|position| self.cell_at(position, column))
-                    .collect::<Vec<_>>();
-                Some(values.join("\n"))
-            }
-        }
-    }
-
     /// Write the table back over the file it came from.
     ///
     /// This is the tab's save entry point, called by the workspace's `Save`
@@ -938,87 +770,54 @@ impl CsvGrid {
         cx.notify();
     }
 
-    /// Insert an empty row below the marked one, or at the end of the file.
-    fn insert_row(&mut self, cx: &mut Context<Self>) {
-        self.commit(cx);
-
-        let at = match self.selection {
-            Selection::Cell { position, .. } | Selection::Row { position } => self
-                .view
-                .table_row(position + 1)
-                .unwrap_or_else(|| self.total_row_count()),
-            _ => self.total_row_count(),
-        };
-
-        self.edits.insert_row(&mut self.document.table, at);
-        self.after_table_change(cx);
-    }
-
-    /// Remove the marked row, if one is marked.
-    fn delete_row(&mut self, cx: &mut Context<Self>) {
-        self.commit(cx);
-
-        let position = match self.selection {
-            Selection::Cell { position, .. } | Selection::Row { position } => position,
-            _ => return,
-        };
-        let Some(row) = self.view.table_row(position) else {
-            return;
-        };
-
-        if self.edits.remove_row(&mut self.document.table, row).is_ok() {
-            self.after_table_change(cx);
-        }
-    }
-
-    /// Insert an empty column right of the marked one, or at the right edge.
-    fn insert_column(&mut self, cx: &mut Context<Self>) {
-        self.commit(cx);
-
-        let index = match self.selection {
-            Selection::Cell { column, .. } | Selection::Column { column } => column + 1,
-            _ => self.column_count(),
-        };
-
-        self.edits.insert_column(
-            &mut self.document.table,
-            index,
-            format!("column {}", index + 1),
-        );
-        self.after_table_change(cx);
-    }
-
-    /// Remove the marked column, if one is marked.
-    fn delete_column(&mut self, cx: &mut Context<Self>) {
-        self.commit(cx);
-
-        let column = match self.selection {
-            Selection::Cell { column, .. } | Selection::Column { column } => column,
-            _ => return,
-        };
-
-        if self
-            .edits
-            .remove_column(&mut self.document.table, column)
-            .is_ok()
-        {
-            self.after_table_change(cx);
-        }
-    }
-
-    /// Rebuild everything a structural edit has to keep in step.
+    /// Rebuild everything an edit to more than one cell has to keep in step.
     ///
-    /// Widths are measured again because a new column has none and a removed one
-    /// must not leave its width behind. The mark is dropped because positions
-    /// and column indices no longer mean what they meant before the edit.
+    /// The mark is dropped because positions and column indices no longer mean
+    /// what they meant before the edit; a caller that knows better sets it again.
     /// Dirtiness is not touched here: it is derived from the history head, so an
     /// undo back to the saved state says "saved" again.
-    fn after_table_change(&mut self, cx: &mut Context<Self>) {
-        self.view.rebuild(&self.document.table);
-        self.column_widths = measure_columns(&self.document, cx.text_system());
+    fn after_structure_change(&mut self, cx: &mut Context<Self>) {
+        self.follow_columns(TableEdits::column_after_apply, cx);
+    }
+
+    /// Move what the view keeps per column to wherever each column went, then
+    /// sort, filter, and measure again.
+    ///
+    /// A dragged width and the sort belong to a column, not to an index, so
+    /// inserting a column to their left must not hand them to a neighbour.
+    fn follow_columns(
+        &mut self,
+        trace: fn(&TableEdits, usize) -> Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut dragged = vec![None; self.column_count()];
+        for (column, width) in self.dragged_widths.iter().enumerate() {
+            if width.is_some()
+                && let Some(slot) =
+                    trace(&self.edits, column).and_then(|column| dragged.get_mut(column))
+            {
+                *slot = *width;
+            }
+        }
+        let sort = self.view.sort().and_then(|key| {
+            Some(SortKey {
+                column: trace(&self.edits, key.column)?,
+                ..key
+            })
+        });
+
+        self.view.set_sort(&self.document.table, sort);
+        self.column_widths = measure_columns(&self.document, cx.text_system())
+            .into_iter()
+            .zip(&dragged)
+            .map(|(measured, dragged)| dragged.unwrap_or(measured))
+            .collect();
+        self.dragged_widths = dragged;
+        self.sort_before_click = None;
         self.selection = Selection::None;
         self.notice = None;
         self.save_error = None;
+        self.refresh_matches(cx);
         cx.notify();
     }
 
@@ -1027,24 +826,27 @@ impl CsvGrid {
         let Some(outcome) = self.edits.undo(&mut self.document.table) else {
             return;
         };
-        self.after_history_move(outcome, cx);
+        self.follow_columns(TableEdits::column_after_undo, cx);
+        self.mark_outcome(outcome);
     }
 
     fn redo(&mut self, cx: &mut Context<Self>) {
         let Some(outcome) = self.edits.redo(&mut self.document.table) else {
             return;
         };
-        self.after_history_move(outcome, cx);
+        self.follow_columns(TableEdits::column_after_apply, cx);
+        self.mark_outcome(outcome);
     }
 
-    /// Put the mark on whatever an undo or redo restored.
-    fn after_history_move(&mut self, outcome: EditOutcome, cx: &mut Context<Self>) {
-        self.view.rebuild(&self.document.table);
-        self.column_widths = measure_columns(&self.document, cx.text_system());
+    /// Put the mark on whatever an undo or redo restored, and show it.
+    fn mark_outcome(&mut self, outcome: EditOutcome) {
         self.selection = self.mark_for(outcome);
-        self.notice = None;
-        self.save_error = None;
-        cx.notify();
+        match self.selection {
+            Selection::Cells { anchor, .. } => self.reveal(anchor.position, anchor.column),
+            Selection::Rows { anchor, .. } => self.reveal(anchor, 0),
+            Selection::Columns { anchor, .. } => self.reveal_column(anchor),
+            Selection::None => {}
+        }
     }
 
     /// The mark that names the row or column a step restored, if it still shows.
@@ -1056,14 +858,14 @@ impl CsvGrid {
             (Some(row), Some(column)) if column < self.column_count() => self
                 .view
                 .position_of(row)
-                .map(|position| Selection::Cell { position, column })
+                .map(|position| Selection::cell(position, column))
                 .unwrap_or(Selection::None),
             (Some(row), None) => self
                 .view
                 .position_of(row)
-                .map(|position| Selection::Row { position })
+                .map(Selection::row)
                 .unwrap_or(Selection::None),
-            (None, Some(column)) if column < self.column_count() => Selection::Column { column },
+            (None, Some(column)) if column < self.column_count() => Selection::column(column),
             _ => Selection::None,
         }
     }
@@ -1083,6 +885,7 @@ impl CsvGrid {
         self.view.set_query(&self.document.table, query);
         // Filtering hides rows, so a marked position may no longer exist.
         self.selection = Selection::None;
+        self.refresh_matches(cx);
         cx.notify();
     }
 
@@ -1099,8 +902,15 @@ impl CsvGrid {
     }
 
     fn clear_query(&mut self, cx: &mut Context<Self>) {
+        self.set_query(String::new(), cx);
+    }
+
+    /// Go back to file order.
+    fn clear_sort(&mut self, cx: &mut Context<Self>) {
         self.commit(cx);
-        self.view.clear_query(&self.document.table);
+        self.view.set_sort(&self.document.table, None);
+        self.selection = Selection::None;
+        self.notice = None;
         cx.notify();
     }
 
@@ -1112,13 +922,32 @@ impl CsvGrid {
     /// Escape is the exception, because nothing binds it.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        let (platform, shift, alt) = (modifiers.platform, modifiers.shift, modifiers.alt);
+
+        // Finding works from anywhere in the grid, an open cell and the find
+        // bar's own fields included.
+        if platform && key == "f" {
+            self.open_find(window, cx);
+            return;
+        }
+        if platform && key == "g" && self.find.is_some() {
+            self.find_step(shift, cx);
+            return;
+        }
+
+        // The key belongs to a text field inside the grid and is only passing
+        // through on its way up.
+        if !self.focus_handle.is_focused(window) {
+            return;
+        }
 
         // An open cell owns the keyboard. Returning here is not tidiness: the
         // last arm below appends any character to the search query, and the
         // platform input handler delivers the same character to the cell, so a
         // keystroke that fell through would be typed twice.
         if self.session.is_some() {
-            if key == "escape" && !event.keystroke.modifiers.platform {
+            if key == "escape" && !platform {
                 self.cancel(cx);
             }
             return;
@@ -1127,36 +956,70 @@ impl CsvGrid {
         // The grid's own shortcuts, plus undo and redo. Cmd+Z is bound only in
         // the editor context, so structural undo is reached from here when no
         // cell is open.
-        if event.keystroke.modifiers.platform {
+        if platform {
             match key {
-                "c" => self.copy_selection(cx),
-                "z" if event.keystroke.modifiers.shift => self.redo(cx),
+                "a" => self.mark_everything(cx),
+                "c" => {
+                    self.copy_selection(cx);
+                }
+                "x" => self.cut_selection(cx),
+                "v" => self.paste_block(cx),
+                "d" if shift => self.duplicate(cx),
+                "d" => self.fill_down(cx),
+                "r" => self.fill_right(cx),
+                "z" if shift => self.redo(cx),
                 "z" => self.undo(cx),
+                "enter" if shift => self.insert_row_above(cx),
+                "enter" => self.insert_row(cx),
+                "left" if alt => self.insert_column_left(cx),
+                "right" if alt => self.insert_column(cx),
+                "backspace" if alt => self.delete_column(cx),
+                "backspace" => self.delete_marked(cx),
                 _ => {}
             }
             return;
         }
 
         // Leave control shortcuts to the platform and to whatever else is bound.
-        if event.keystroke.modifiers.control {
+        if modifiers.control {
+            return;
+        }
+
+        let arrow = match key {
+            "up" => Some((0, -1)),
+            "down" => Some((0, 1)),
+            "left" => Some((-1, 0)),
+            "right" => Some((1, 0)),
+            _ => None,
+        };
+        if let Some((dx, dy)) = arrow {
+            match (alt, shift) {
+                (true, _) if dy != 0 => self.move_rows(dy, cx),
+                (true, _) => self.move_columns(dx, cx),
+                (false, true) => self.extend_selection(dx, dy, cx),
+                (false, false) => self.move_selection(dx, dy, cx),
+            }
             return;
         }
 
         match key {
-            "backspace" => self.delete_last_query_char(cx),
+            // Typing a filter drops the mark, so the two uses of Backspace never
+            // compete: with a mark it empties cells, without one it edits the
+            // filter.
+            "backspace" if self.selection.is_none() => self.delete_last_query_char(cx),
+            "backspace" | "delete" => self.clear_selection(cx),
             "escape" => {
+                self.find = None;
                 self.selection = Selection::None;
                 self.clear_query(cx);
             }
-            "enter" => {
-                if let Selection::Cell { position, column } = self.selection {
-                    self.start_editing(position, column, None, window, cx);
+            "enter" => match self.selection {
+                Selection::Cells { anchor, .. } => {
+                    self.start_editing(anchor.position, anchor.column, None, window, cx);
                 }
-            }
-            "up" => self.move_selection(0, -1, cx),
-            "down" => self.move_selection(0, 1, cx),
-            "left" => self.move_selection(-1, 0, cx),
-            "right" => self.move_selection(1, 0, cx),
+                Selection::Columns { anchor, .. } => self.start_renaming(anchor, window, cx),
+                _ => {}
+            },
             _ => {
                 if let Some(text) = event.keystroke.key_char.as_deref()
                     && !text.is_empty()
@@ -1216,7 +1079,7 @@ impl CsvGrid {
     fn status_bar(&self, cx: &Context<Self>) -> Div {
         let total = self.total_row_count();
         let columns = self.column_count();
-        let dirty = self.is_dirty();
+        let dirty = self.is_dirty(cx);
         let counts = if self.view.len() == total {
             format!("{total} rows, {columns} columns")
         } else {
@@ -1254,6 +1117,14 @@ impl CsvGrid {
             );
         }
 
+        let (rows, columns) = (self.marked_positions().len(), self.marked_columns().len());
+        if rows * columns > 1 {
+            bar = bar.child(div().text_xs().text_color(theme::text_muted()).child(
+                SharedString::from(format!("{rows} \u{d7} {columns} marked")),
+            ));
+        }
+
+        let on_columns = matches!(self.selection, Selection::Columns { .. });
         let mut bar = bar
             // The counts stay left and the state stays right however wide the
             // window is.
@@ -1261,7 +1132,40 @@ impl CsvGrid {
             .child(self.edit_button("insert-row", "+ row", Self::insert_row, cx))
             .child(self.edit_button("delete-row", "- row", Self::delete_row, cx))
             .child(self.edit_button("insert-column", "+ col", Self::insert_column, cx))
-            .child(self.edit_button("delete-column", "- col", Self::delete_column, cx));
+            .child(self.edit_button("delete-column", "- col", Self::delete_column, cx))
+            .when(!self.selection.is_none(), |el| {
+                el.child(self.edit_button("duplicate", "duplicate", Self::duplicate, cx))
+            })
+            // The arrows move whatever is marked: columns sideways, and
+            // anything else up and down with its rows.
+            .when(on_columns, |el| {
+                el.child(self.edit_button(
+                    "move-left",
+                    "\u{2190}",
+                    |this, cx| this.move_columns(-1, cx),
+                    cx,
+                ))
+                .child(self.edit_button(
+                    "move-right",
+                    "\u{2192}",
+                    |this, cx| this.move_columns(1, cx),
+                    cx,
+                ))
+            })
+            .when(!on_columns && !self.selection.is_none(), |el| {
+                el.child(self.edit_button(
+                    "move-up",
+                    "\u{2191}",
+                    |this, cx| this.move_rows(-1, cx),
+                    cx,
+                ))
+                .child(self.edit_button(
+                    "move-down",
+                    "\u{2193}",
+                    |this, cx| this.move_rows(1, cx),
+                    cx,
+                ))
+            });
 
         if let Some(notice) = self.repairs_notice() {
             bar = bar.child(
@@ -1376,6 +1280,20 @@ impl CsvGrid {
                         .on_click(cx.listener(|this, _event, _window, cx| this.clear_query(cx))),
                 )
             })
+            .when(self.view.sort().is_some(), |el| {
+                el.child(self.edit_button("clear-sort", "clear sort", Self::clear_sort, cx))
+            })
+            .child(
+                div()
+                    .id("open-find")
+                    .debug_selector(|| "open-find".to_string())
+                    .px_2()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(theme::accent())
+                    .child("find")
+                    .on_click(cx.listener(|this, _event, window, cx| this.open_find(window, cx))),
+            )
     }
 
     /// The full width of the widest row.
@@ -1498,11 +1416,8 @@ impl CsvGrid {
     /// One column letter. Clicking it marks the column, which is the one thing
     /// the name below it does not already do.
     fn letter_cell(&self, column: usize, width: f32, cx: &Context<Self>) -> Stateful<Div> {
-        let marked = match self.selection {
-            Selection::Column { column: marked } => marked == column,
-            Selection::Cell { column: marked, .. } => marked == column,
-            _ => false,
-        };
+        let marked = !matches!(self.selection, Selection::Rows { .. })
+            && self.marked_columns().contains(&column);
 
         div()
             .id(ElementId::named_usize("letter", column))
@@ -1510,6 +1425,7 @@ impl CsvGrid {
                 let selector = format!("letter-{column}");
                 move || selector
             })
+            .relative()
             .w(px(width))
             .flex_shrink_0()
             .h(px(LETTERS_HEIGHT))
@@ -1523,9 +1439,23 @@ impl CsvGrid {
                 el.bg(theme::selection()).text_color(theme::accent())
             })
             .child(SharedString::from(column_label(column)))
-            .on_click(
-                cx.listener(move |this, _event, window, cx| this.mark_column(column, window, cx)),
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.focus(window);
+                    this.mark_column(column, event.modifiers.shift, cx);
+                }),
             )
+            .on_mouse_move(
+                cx.listener(move |this, event: &MouseMoveEvent, _window, cx| {
+                    let target = CellAt {
+                        position: 0,
+                        column,
+                    };
+                    this.drag_mark(MarkDrag::Columns, target, event, cx);
+                }),
+            )
+            .child(self.resize_handle("letter", column, cx))
     }
 
     /// The row numbers down the left edge, which never scroll sideways.
@@ -1570,13 +1500,8 @@ impl CsvGrid {
     /// One row number, counting from one the way every tool that shows a row
     /// count does.
     fn number_cell(&self, position: usize, cx: &Context<Self>) -> Stateful<Div> {
-        let marked = match self.selection {
-            Selection::Row { position: marked } => marked == position,
-            Selection::Cell {
-                position: marked, ..
-            } => marked == position,
-            _ => false,
-        };
+        let marked = !matches!(self.selection, Selection::Columns { .. })
+            && self.marked_positions().contains(&position);
 
         div()
             .id(ElementId::named_usize("row-number", position))
@@ -1600,8 +1525,21 @@ impl CsvGrid {
                 el.bg(theme::selection()).text_color(theme::accent())
             })
             .child(SharedString::from((position + 1).to_string()))
-            .on_click(
-                cx.listener(move |this, _event, window, cx| this.mark_row(position, window, cx)),
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.focus(window);
+                    this.mark_row(position, event.modifiers.shift, cx);
+                }),
+            )
+            .on_mouse_move(
+                cx.listener(move |this, event: &MouseMoveEvent, _window, cx| {
+                    let target = CellAt {
+                        position,
+                        column: 0,
+                    };
+                    this.drag_mark(MarkDrag::Rows, target, event, cx);
+                }),
             )
     }
 
@@ -1734,9 +1672,7 @@ impl CsvGrid {
         // vertical one, and neither moves on the axis it does not own. Without
         // this the numbers would keep answering for the rows that were in view
         // when the file opened, which is worse than showing none.
-        self.header_scroll.set_offset(point(next.x, px(0.0)));
-        self.gutter_scroll.set_offset(point(px(0.0), next.y));
-        self.body_scroll.set_offset(next);
+        self.scroll_to(next);
         cx.notify();
     }
 
@@ -1797,6 +1733,11 @@ impl CsvGrid {
         let label = self.document.table.header(column).unwrap_or_default();
         let sort = self.view.sort().filter(|key| key.column == column);
         let sorted = sort.is_some();
+        let renaming = self
+            .header_edit
+            .as_ref()
+            .filter(|edit| edit.column == column)
+            .map(|edit| edit.field.clone());
         // One glyph, so the sorted column needs no extra room and columns do not
         // move when the sort changes.
         let indicator = match sort {
@@ -1817,6 +1758,7 @@ impl CsvGrid {
                 let selector = format!("header-{column}");
                 move || selector
             })
+            .relative()
             .w(px(width))
             .flex_shrink_0()
             .flex()
@@ -1837,7 +1779,10 @@ impl CsvGrid {
                     .font_family(theme::monospace())
                     .text_size(px(CELL_FONT_SIZE))
                     .truncate()
-                    .child(SharedString::from(label.to_string())),
+                    .map(|el| match renaming {
+                        Some(field) => el.child(field),
+                        None => el.child(SharedString::from(label.to_string())),
+                    }),
             )
             .child(
                 div()
@@ -1845,7 +1790,12 @@ impl CsvGrid {
                     .text_color(theme::text_muted())
                     .child(SharedString::from(indicator)),
             )
-            .on_click(cx.listener(move |this, _event, _window, cx| this.toggle_sort(column, cx)))
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    this.click_header(column, event.click_count(), window, cx);
+                }),
+            )
+            .child(self.resize_handle("name", column, cx))
     }
 
     fn row(&self, position: usize, top: f32, cx: &Context<Self>) -> Stateful<Div> {
@@ -1860,6 +1810,14 @@ impl CsvGrid {
                 .and_then(|row| table.get(row, column))
                 .unwrap_or_default()
                 .to_string();
+
+            // Only the rows on screen are asked, so this stays cheap in a file
+            // of any size.
+            let is_match = self
+                .find
+                .as_ref()
+                .and_then(|bar| bar.needle.as_ref())
+                .is_some_and(|needle| needle.is_in(&text));
 
             let session = self
                 .session
@@ -1893,6 +1851,7 @@ impl CsvGrid {
                     .when(self.cell_is_focused(position, column), |el| {
                         el.bg(theme::selection_strong())
                     })
+                    .when(is_match, |el| el.text_color(theme::accent()))
                     .child(content),
             );
         }
@@ -1925,6 +1884,12 @@ impl CsvGrid {
             .on_mouse_move(
                 cx.listener(move |this, event: &MouseMoveEvent, _window, cx| {
                     this.drag_caret(row, event, cx);
+                    // Past the last column still means the last column.
+                    let column = this
+                        .column_at(event.position.x)
+                        .unwrap_or(this.column_count().saturating_sub(1));
+                    let target = CellAt { position, column };
+                    this.drag_mark(MarkDrag::Cells, target, event, cx);
                 }),
             )
             .on_mouse_up(
@@ -1955,15 +1920,16 @@ impl CsvGrid {
             return;
         };
 
-        if let Some(session) = self.session.as_ref() {
-            if Some(session.row) == row && session.column == column {
-                if event.click_count < 2 {
-                    self.place_caret(column, event.position.x, event.modifiers.shift, true, cx);
-                }
-                return;
+        if let Some(session) = self.session.as_ref()
+            && Some(session.row) == row
+            && session.column == column
+        {
+            if event.click_count < 2 {
+                self.place_caret(column, event.position.x, event.modifiers.shift, true, cx);
             }
-            self.commit(cx);
+            return;
         }
+        self.commit(cx);
 
         // Committing can move the row under a sort or hide it behind the
         // filter, so the position is looked up again before it is used.
@@ -1974,7 +1940,7 @@ impl CsvGrid {
         if event.click_count == 2 {
             self.start_editing(position, column, Some(event.position.x), window, cx);
         } else {
-            self.select_cell_at(position, event.position.x, cx);
+            self.mark_cell(position, column, event.modifiers.shift, cx);
         }
     }
 
@@ -2089,52 +2055,12 @@ impl CsvGrid {
     }
 }
 
-/// Split `text` into runs so the selection is washed and a composition is
-/// underlined, without changing the bytes.
-///
-/// `StyledText` asserts that the runs cover the text exactly, so the boundaries
-/// of the selection and the composition are the only places a run may start.
-fn text_runs(text: &str, selection: Range<usize>, marked: Option<Range<usize>>) -> Vec<TextRun> {
-    let mut boundaries = vec![0, text.len(), selection.start, selection.end];
-    if let Some(marked) = &marked {
-        boundaries.push(marked.start);
-        boundaries.push(marked.end);
-    }
-    boundaries.retain(|edge| *edge <= text.len());
-    boundaries.sort_unstable();
-    boundaries.dedup();
-
-    let font = font(theme::monospace());
-    boundaries
-        .windows(2)
-        .filter_map(|pair| {
-            let (start, end) = (pair[0], pair[1]);
-            if start == end {
-                return None;
-            }
-            let selected =
-                !selection.is_empty() && start >= selection.start && end <= selection.end;
-            let composing = marked
-                .as_ref()
-                .is_some_and(|marked| start >= marked.start && end <= marked.end);
-            Some(TextRun {
-                len: end - start,
-                font: font.clone(),
-                color: theme::text(),
-                background_color: selected.then(theme::selection),
-                underline: composing.then(|| gpui::UnderlineStyle {
-                    thickness: px(1.0),
-                    color: Some(theme::accent()),
-                    wavy: false,
-                }),
-                strikethrough: None,
-            })
-        })
-        .collect()
-}
-
 impl Render for CsvGrid {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.refocus) && !self.find_is_focused(window, cx) {
+            self.focus(window);
+        }
+
         div()
             .id("csv-grid")
             .flex()
@@ -2180,7 +2106,21 @@ impl Render for CsvGrid {
                 MouseButton::Left,
                 cx.listener(|this, _event: &MouseDownEvent, window, _cx| this.focus(window)),
             )
+            // Drags are followed here because they leave the element they began on.
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                this.drag_resize(event, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
+                    this.mark_drag = None;
+                    if this.resize.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .child(self.search_bar(cx))
+            .children(self.find_bar(cx))
             .child(self.body(cx))
             .child(self.status_bar(cx))
     }
@@ -2480,6 +2420,8 @@ fn plural(count: usize) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    mod editing;
+
     use super::*;
     use bromine_core::{load_csv, parse_csv};
     use gpui::{
@@ -3060,10 +3002,10 @@ mod tests {
         let (grid, cx) = grid(cx);
 
         click(cx, "row-number-1");
-        assert_eq!(mark(cx, &grid), Selection::Row { position: 1 });
+        assert_eq!(mark(cx, &grid), Selection::row(1));
 
         click(cx, "letter-1");
-        assert_eq!(mark(cx, &grid), Selection::Column { column: 1 });
+        assert_eq!(mark(cx, &grid), Selection::column(1));
     }
 
     #[gpui::test]
@@ -3072,22 +3014,10 @@ mod tests {
         let first_width = cx.update(|_window, app| grid.read(app).column_widths[0]);
 
         click_at(cx, "row-1", 10.0);
-        assert_eq!(
-            mark(cx, &grid),
-            Selection::Cell {
-                position: 1,
-                column: 0
-            }
-        );
+        assert_eq!(mark(cx, &grid), Selection::cell(1, 0));
 
         click_at(cx, "row-1", first_width + 10.0);
-        assert_eq!(
-            mark(cx, &grid),
-            Selection::Cell {
-                position: 1,
-                column: 1
-            }
-        );
+        assert_eq!(mark(cx, &grid), Selection::cell(1, 1));
     }
 
     #[gpui::test]
@@ -3114,32 +3044,17 @@ mod tests {
         focus(cx, &grid);
 
         cx.simulate_keystrokes("down");
-        assert_eq!(
-            mark(cx, &grid),
-            Selection::Cell {
-                position: 1,
-                column: 0
-            }
-        );
+        assert_eq!(mark(cx, &grid), Selection::cell(1, 0));
 
         cx.simulate_keystrokes("right right");
         assert_eq!(
             mark(cx, &grid),
-            Selection::Cell {
-                position: 1,
-                column: 1
-            },
+            Selection::cell(1, 1),
             "the right edge must stop rather than fall off the table"
         );
 
         cx.simulate_keystrokes("up up");
-        assert_eq!(
-            mark(cx, &grid),
-            Selection::Cell {
-                position: 0,
-                column: 1
-            }
-        );
+        assert_eq!(mark(cx, &grid), Selection::cell(0, 1));
     }
 
     #[gpui::test]
@@ -3148,7 +3063,7 @@ mod tests {
 
         click(cx, "edit-insert-row");
         assert_eq!(visible_rows(cx, &grid), 4);
-        assert!(cx.update(|_window, app| grid.read(app).is_dirty()));
+        assert!(cx.update(|_window, app| grid.read(app).is_dirty(app)));
         draw(cx);
 
         click(cx, "row-number-0");
@@ -3180,11 +3095,11 @@ mod tests {
 
         click(cx, "edit-insert-row");
         assert_eq!(visible_rows(cx, &grid), 2);
-        assert!(cx.update(|_window, app| grid.read(app).is_dirty()));
+        assert!(cx.update(|_window, app| grid.read(app).is_dirty(app)));
 
         cx.update(|_window, app| grid.update(app, |grid, cx| grid.save(cx)));
 
-        assert!(!cx.update(|_window, app| grid.read(app).is_dirty()));
+        assert!(!cx.update(|_window, app| grid.read(app).is_dirty(app)));
         let reloaded = load_csv(&path).expect("the saved file still loads");
         assert_eq!(reloaded.table.row_count(), 2);
         assert_eq!(reloaded.table.get(0, 1), Some("412"));
@@ -3441,13 +3356,7 @@ mod tests {
 
         assert!(!editing(cx, &grid));
         assert_eq!(cell(cx, &grid, 0, 0), "ada!");
-        assert_eq!(
-            mark(cx, &grid),
-            Selection::Cell {
-                position: 1,
-                column: 0
-            }
-        );
+        assert_eq!(mark(cx, &grid), Selection::cell(1, 0));
     }
 
     #[gpui::test]
@@ -3462,13 +3371,7 @@ mod tests {
 
         assert!(!editing(cx, &grid));
         assert_eq!(cell(cx, &grid, 0, 0), "ada!");
-        assert_eq!(
-            mark(cx, &grid),
-            Selection::Cell {
-                position: 0,
-                column: 1
-            }
-        );
+        assert_eq!(mark(cx, &grid), Selection::cell(0, 1));
     }
 
     #[gpui::test]
@@ -3489,7 +3392,7 @@ mod tests {
         // save, and the next Cmd+Z must not bring the cancelled text back.
         cx.simulate_keystrokes("cmd-z");
         assert_eq!(cell(cx, &grid, 1, 1), "88");
-        assert!(!cx.update(|_window, app| grid.read(app).is_dirty()));
+        assert!(!cx.update(|_window, app| grid.read(app).is_dirty(app)));
     }
 
     #[gpui::test]
@@ -3532,13 +3435,7 @@ mod tests {
 
         assert!(!editing(cx, &grid));
         assert_eq!(cell(cx, &grid, 0, 1), "412x");
-        assert_eq!(
-            mark(cx, &grid),
-            Selection::Cell {
-                position: 1,
-                column: 0
-            }
-        );
+        assert_eq!(mark(cx, &grid), Selection::cell(1, 0));
     }
 
     #[gpui::test]
@@ -3573,10 +3470,7 @@ mod tests {
         assert_eq!(caret(cx, &grid), Some(1));
         assert_eq!(
             mark(cx, &grid),
-            Selection::Cell {
-                position: 0,
-                column: 1
-            },
+            Selection::cell(0, 1),
             "the mark must not slide out from under the open cell"
         );
 
@@ -3596,13 +3490,7 @@ mod tests {
 
         assert!(!editing(cx, &grid));
         assert_eq!(cell(cx, &grid, 1, 1), "889");
-        assert_eq!(
-            mark(cx, &grid),
-            Selection::Cell {
-                position: 2,
-                column: 1
-            }
-        );
+        assert_eq!(mark(cx, &grid), Selection::cell(2, 1));
     }
 
     #[gpui::test]
@@ -3632,7 +3520,7 @@ mod tests {
             cx.update(|_window, app| grid.read(app).notice.is_some()),
             "a refused paste has to say why"
         );
-        assert!(!cx.update(|_window, app| grid.read(app).is_dirty()));
+        assert!(!cx.update(|_window, app| grid.read(app).is_dirty(app)));
     }
 
     #[gpui::test]
@@ -3674,8 +3562,8 @@ mod tests {
         cx.simulate_keystrokes("cmd-z");
 
         assert_eq!(visible_rows(cx, &grid), 3);
-        assert_eq!(mark(cx, &grid), Selection::Row { position: 1 });
-        assert!(!cx.update(|_window, app| grid.read(app).is_dirty()));
+        assert_eq!(mark(cx, &grid), Selection::row(1));
+        assert!(!cx.update(|_window, app| grid.read(app).is_dirty(app)));
     }
 
     #[gpui::test]
@@ -3751,7 +3639,7 @@ mod tests {
         cx.update(|_window, app| grid.update(app, |grid, cx| grid.save(cx)));
 
         assert!(!editing(cx, &grid), "saving closes the open cell");
-        assert!(!cx.update(|_window, app| grid.read(app).is_dirty()));
+        assert!(!cx.update(|_window, app| grid.read(app).is_dirty(app)));
         let saved = std::fs::read_to_string(&path).expect("the file is readable");
         assert_eq!(saved, "name,commits\nada,4129\n");
 
