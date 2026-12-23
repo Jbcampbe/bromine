@@ -4,7 +4,10 @@
 //! the views stay about layout. Values are written as `hsla` rather than hex so
 //! they can be nudged by eye without a conversion step.
 
-use gpui::{Hsla, hsla};
+use std::sync::Arc;
+
+use bromine_core::{AlertKind, Token};
+use gpui::{Font, FontFeatures, Hsla, font, hsla};
 
 /// The window behind everything else.
 pub fn background() -> Hsla {
@@ -89,13 +92,61 @@ pub fn image_placeholder() -> Hsla {
     hsla(0.611, 0.08, 0.13, 1.0)
 }
 
-/// The font for prose in the Markdown view.
-///
-/// The system font is what Bear and every other macOS writing app uses; a
-/// bundled serif would be a larger change than this view needs. GPUI falls back
-/// to its default if the family is missing.
+/// Text marked with `<mark>`.
+pub fn highlight() -> Hsla {
+    hsla(0.12, 0.70, 0.45, 0.35)
+}
+
+/// The colour of one kind of code token.
+pub fn code_token(token: Token) -> Hsla {
+    match token {
+        Token::Plain => text(),
+        Token::Comment => text_muted(),
+        Token::String => hsla(0.57, 0.90, 0.80, 1.0),
+        Token::Keyword => hsla(0.01, 0.95, 0.72, 1.0),
+        Token::Constant => hsla(0.58, 0.95, 0.74, 1.0),
+        Token::Function => hsla(0.74, 0.85, 0.80, 1.0),
+        Token::Tag | Token::Inserted => hsla(0.36, 0.60, 0.66, 1.0),
+        Token::Variable => hsla(0.08, 0.95, 0.67, 1.0),
+        Token::Deleted => hsla(0.01, 0.95, 0.80, 1.0),
+    }
+}
+
+/// The bar, icon, and title of a GitHub alert.
+pub fn alert(kind: AlertKind) -> Hsla {
+    match kind {
+        AlertKind::Note => hsla(0.59, 0.85, 0.62, 1.0),
+        AlertKind::Tip => hsla(0.36, 0.55, 0.50, 1.0),
+        AlertKind::Important => hsla(0.72, 0.85, 0.72, 1.0),
+        AlertKind::Warning => hsla(0.11, 0.70, 0.50, 1.0),
+        AlertKind::Caution => hsla(0.01, 0.90, 0.63, 1.0),
+    }
+}
+
+/// The font for prose in the Markdown view: the system font, which is also
+/// the first choice in GitHub's stylesheet.
 pub fn prose_font() -> &'static str {
-    "Helvetica Neue"
+    ".SystemUIFont"
+}
+
+/// [`prose_font`] as a font to shape text with.
+pub fn prose() -> Font {
+    font(prose_font())
+}
+
+/// Figures that all take the same width.
+pub fn tabular_figures() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".to_string(), 1)]))
+}
+
+/// The font emoji are drawn with.
+pub fn emoji() -> Font {
+    font("Apple Color Emoji")
+}
+
+/// [`monospace`] as a font to shape text with.
+pub fn code() -> Font {
+    font(monospace())
 }
 
 /// The font for cell values and column headers.

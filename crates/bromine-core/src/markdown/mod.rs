@@ -12,11 +12,24 @@
 //! the inactive one, and [`Row::active_runs`] splices the hidden source back in
 //! with the same styles. [`Row::display_to_source`] and
 //! [`Row::source_to_display`] move between them.
+//!
+//! Rows are what the editor works on. What a reader sees is the page in
+//! [`render`]: nested blocks and inline runs, laid out the way GitHub does.
 
+mod dom;
+mod highlight;
 mod parse;
+mod render;
+
+pub use highlight::Token;
+pub use render::{
+    AlertKind, CodeBlock, CodeLine, Flow, ImagePlace, Inline, InlineImage, InlineStyle, InlineText,
+    Length, ListItem, Marker, Node, NodeKind, RenderCell, RenderRow, RenderTable, Script,
+};
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::{CoreError, TextDocument, UndoOutcome};
 
@@ -408,17 +421,20 @@ pub struct MarkdownDocument {
     rows: Vec<Row>,
     blocks: Vec<Block>,
     tables: Vec<TableBlock>,
+    page: Arc<Vec<Node>>,
 }
 
 impl MarkdownDocument {
     /// Build a model over a text document that has already been loaded.
     pub fn new(text: TextDocument) -> Self {
         let (rows, blocks, tables) = parse::parse(&text);
+        let page = Arc::new(render_page(&text));
         Self {
             text,
             rows,
             blocks,
             tables,
+            page,
         }
     }
 
@@ -459,6 +475,11 @@ impl MarkdownDocument {
         &self.tables
     }
 
+    /// The rendered page, shared so a view can hold it while it draws.
+    pub fn page(&self) -> &Arc<Vec<Node>> {
+        &self.page
+    }
+
     pub fn block(&self, id: BlockId) -> Option<&Block> {
         self.blocks.get(id.0)
     }
@@ -471,9 +492,19 @@ impl MarkdownDocument {
         self.text.is_lossy()
     }
 
+    /// The line a source offset falls on, counting from zero.
+    ///
+    /// The view asks this for every block it draws, on every frame, so it
+    /// searches the rows instead of counting line breaks from the start.
+    pub fn line_of(&self, offset: usize) -> usize {
+        self.rows
+            .partition_point(|row| row.source.start <= offset)
+            .saturating_sub(1)
+    }
+
     /// The row for a source offset.
     pub fn row_of_offset(&self, offset: usize) -> Option<&Row> {
-        self.rows.get(self.text.line_of(offset))
+        self.rows.get(self.line_of(offset))
     }
 
     /// The block containing a source offset.
@@ -538,6 +569,7 @@ impl MarkdownDocument {
         self.rows = rows;
         self.blocks = blocks;
         self.tables = tables;
+        self.page = Arc::new(render_page(&self.text));
     }
 
     /// Replace part of a cell's content, escaping pipes and dropping newlines.
@@ -713,6 +745,11 @@ impl MarkdownDocument {
     }
 }
 
+fn render_page(text: &TextDocument) -> Vec<Node> {
+    let base_dir = text.path().parent().unwrap_or_else(|| Path::new("."));
+    render::render(text.text(), base_dir)
+}
+
 /// Escape the characters that would break a table cell.
 pub fn escape_cell_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -792,5 +829,7 @@ fn render_table_line(cells: &[String], widths: &[usize], columns: usize) -> Stri
     line
 }
 
+#[cfg(test)]
+mod render_tests;
 #[cfg(test)]
 mod tests;

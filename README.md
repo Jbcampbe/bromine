@@ -128,13 +128,15 @@ quiet to read, literal to edit.
   table gets a toolbar for adding and removing rows and columns and for setting
   each column's alignment. A cell edit is clamped to that cell, so typing can
   never eat a pipe.
-- **Images are blocks.** A relative path resolves beside the Markdown file, and
-  `http(s)` images load through the same cache. A missing image leaves a
-  bordered placeholder with its alt text and destination instead of a hole.
-- **GitHub-flavoured Markdown, including HTML.** Tables, task lists,
-  strikethrough, footnotes, and the raw HTML that README files use for centred
-  headers and badges all read as content. Tags are never shown as text and never
-  executed; `align`, headings, rules, and `<img>` still do their job.
+- **It looks like GitHub.** Alerts, footnotes, `:emoji:`, autolinks, highlighted
+  code, collapsible `<details>`, and the HTML that README files use for centred
+  logos and tables of sponsors are laid out as they are on a repository page,
+  down to where the lines break. HTML is never executed.
+- **Images sit in the text.** Badges line up in a row, text flows around a
+  floated picture, and GIFs play. A relative path resolves beside the Markdown
+  file. An image that cannot be loaded leaves its alt text in a bordered box.
+- **Not drawn yet:** Mermaid diagrams and math show their source, a video shows
+  as a link, and clicking a link places the caret instead of opening it.
 - **`Cmd+B` and `Cmd+I`** wrap the selection, and a document over 2 MB or
   20,000 rows opens read-only with the reason in the status strip.
 

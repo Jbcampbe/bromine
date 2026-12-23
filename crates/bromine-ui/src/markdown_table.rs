@@ -55,7 +55,17 @@ pub(crate) fn table_element(
         );
     }
 
-    let mut container = div().w_full().my_3().flex().flex_col().gap_2();
+    // A click that reaches the page moves the caret, which would close the grid
+    // before a toolbar button could see the rest of its click.
+    let mut container = div()
+        .w_full()
+        .my_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+            cx.stop_propagation()
+        });
     if active {
         container = container.child(toolbar(view, table_index, table, cx));
     }

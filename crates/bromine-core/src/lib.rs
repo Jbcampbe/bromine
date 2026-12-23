@@ -27,9 +27,10 @@ pub use edits::{CaretMove, EditOutcome, StepId, TableEdits};
 pub use error::CoreError;
 pub use json::{JsonDocument, load_json, parse_json};
 pub use markdown::{
-    Alignment, Block, BlockId, BlockKind, CellEdit, CellPosition, ImageInfo, ImageLocation,
-    ListMarker, MarkdownDocument, Row, RowKind, Run, RunStyle, TableBlock, TableCell,
-    load_markdown,
+    AlertKind, Alignment, Block, BlockId, BlockKind, CellEdit, CellPosition, CodeBlock, CodeLine,
+    Flow, ImageInfo, ImageLocation, ImagePlace, Inline, InlineImage, InlineStyle, InlineText,
+    Length, ListItem, ListMarker, MarkdownDocument, Marker, Node, NodeKind, RenderCell, RenderRow,
+    RenderTable, Row, RowKind, Run, RunStyle, Script, TableBlock, TableCell, Token, load_markdown,
 };
 pub use table::{ColumnInsertion, ColumnRemoval, Repairs, Table};
 pub use text::{EditKind, LineEnding, TextDocument, UndoOutcome};
