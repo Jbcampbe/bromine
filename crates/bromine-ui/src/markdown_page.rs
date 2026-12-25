@@ -1,10 +1,11 @@
 //! The rendered page: blocks, laid out the way GitHub's stylesheet does.
 //!
-//! The page is drawn from the document's render tree, except for the block the
-//! caret is in. That block's source lines are drawn in its place, which is how
-//! an edit happens where the text is read. Any active line the tree has no
-//! block for (a closing `</div>`, a comment) is drawn between the blocks around
-//! it, so the caret is never somewhere invisible.
+//! The page is drawn from the document's render tree, the block the caret is in
+//! included: it only gains the caret and the markers right beside it, which core
+//! puts into its flow. HTML and paragraphs with images are the exception. There
+//! the source is what is being edited, so its lines are drawn in the block's
+//! place. So is any line the tree has no block for (a comment, a link's address
+//! at the end of the file), so the caret is never somewhere invisible.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -12,8 +13,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use bromine_core::{
-    AlertKind, Alignment, CodeBlock, Flow, Inline, Length, ListItem, Marker, Node, NodeKind,
-    RenderCell, RenderTable, RowKind,
+    AlertKind, Alignment, BlockKind, CellPosition, CodeBlock, Flow, Inline, InlineStyle,
+    InlineText, Length, ListItem, Marker, Node, NodeKind, RenderCell, RenderTable, RowKind,
 };
 use gpui::{
     AnyElement, App, Context, Div, IntoElement, MouseButton, MouseDownEvent, TextAlign, Window,
@@ -21,12 +22,11 @@ use gpui::{
 };
 
 use crate::markdown_flow::{
-    Float, FlowConstraints, FlowElement, FlowLayout, FlowStyle, Intrinsic, image_signature,
-    layout_code, layout_flow, measure_flow,
+    CODE_LINE_HEIGHT, FENCE_HEIGHT, Float, FlowConstraints, FlowElement, FlowLayout, FlowStyle,
+    Intrinsic, SourceLine, image_signature, layout_code, layout_flow, measure_flow,
 };
 use crate::markdown_image::{ImageRequest, ImageState, image_state};
-use crate::markdown_row::{ShapedTextElement, TextKey, row_visual};
-use crate::markdown_table::table_element;
+use crate::markdown_row::{ShapedTextElement, row_visual};
 use crate::markdown_view::MarkdownView;
 use crate::theme;
 
@@ -103,9 +103,12 @@ struct Painter<'a, 'b> {
     window: &'a mut Window,
     cx: &'a mut Context<'b, MarkdownView>,
     focused: bool,
-    /// The source lines to show raw, and those already shown.
+    /// The source lines that have to be somewhere on the page, because the
+    /// caret is in them, and those already shown.
     active: Vec<usize>,
     shown: HashSet<usize>,
+    /// The table cell the caret is in.
+    cell: Option<CellPosition>,
 }
 
 /// Blocks drawn one under the other. Neighbouring margins collapse into the
@@ -177,20 +180,20 @@ pub(crate) fn page_elements(
     window: &mut Window,
     cx: &mut Context<MarkdownView>,
 ) -> Vec<AnyElement> {
-    let page = view.document.page().clone();
+    let page = view.shown.page.clone();
     view.page_cache.borrow_mut().prepare(&page, width);
-    let active = view
-        .active_block
-        .map(|active| {
+    let active = match view.shown.caret {
+        // All of an HTML block is source together.
+        Some(caret) => {
+            let line = view.document.line_of(caret);
             view.document
-                .rows()
-                .iter()
-                .enumerate()
-                .filter(|(_, row)| row.block == active)
-                .map(|(index, _)| index)
-                .collect()
-        })
-        .unwrap_or_default();
+                .block_of_offset(caret)
+                .and_then(|block| view.document.block(block))
+                .filter(|block| is_html(block))
+                .map_or(vec![line], |block| block.rows.clone().collect())
+        }
+        None => Vec::new(),
+    };
     let last_line = view.document.rows().len();
     let mut painter = Painter {
         view,
@@ -199,6 +202,7 @@ pub(crate) fn page_elements(
         focused,
         active,
         shown: HashSet::new(),
+        cell: (view.shown.caret).and_then(|caret| view.document.cell_at_offset(caret)),
     };
     let frame = Frame {
         width,
@@ -208,6 +212,24 @@ pub(crate) fn page_elements(
         in_summary: false,
     };
     painter.top_level(&page, &frame, 0..last_line).elements
+}
+
+/// A stretch of source as text that has no format.
+fn plain_flow(source: &str, range: Range<usize>, style: InlineStyle) -> Flow {
+    Flow {
+        id: 0,
+        inlines: vec![Inline::Text(InlineText {
+            text: source[range.clone()].to_string(),
+            source: range,
+            style,
+        })],
+        alignment: Alignment::None,
+        spans: Vec::new(),
+    }
+}
+
+fn is_html(block: &bromine_core::Block) -> bool {
+    block.html || matches!(block.kind, BlockKind::Html)
 }
 
 fn margins(node: &Node, in_list: bool) -> (f32, f32) {
@@ -253,15 +275,13 @@ fn trailing(nodes: &[Node], in_list: bool) -> f32 {
 }
 
 impl Painter<'_, '_> {
-    fn lines_of(&self, source: &Range<usize>) -> Range<usize> {
-        let document = &self.view.document;
-        let first = document.line_of(source.start);
-        let last = document.line_of(source.end.saturating_sub(1).max(source.start));
-        first..last + 1
-    }
-
     fn touches_active(&self, lines: &Range<usize>) -> bool {
         self.active.iter().any(|line| lines.contains(line))
+    }
+
+    /// Whether these lines are drawn around the caret, and it is still there.
+    fn is_editing(&self, lines: &Range<usize>) -> bool {
+        self.touches_active(lines) && lines.contains(&self.view.document.line_of(self.view.caret()))
     }
 
     /// Lay the page out, leaving blocks far outside the window as blank space
@@ -274,7 +294,7 @@ impl Painter<'_, '_> {
         let mut stack = Stack::default();
         let mut floats: Vec<Float> = Vec::new();
         for (index, node) in nodes.iter().enumerate() {
-            let node_lines = self.lines_of(&node.source);
+            let node_lines = node.lines.clone();
             self.flush_active(lines.start..node_lines.start, &mut stack);
             let (top, bottom) = outer_margins(node, false);
             let gap = stack.gap(top);
@@ -350,9 +370,9 @@ impl Painter<'_, '_> {
     }
 
     /// Draw blocks that nothing outside flows into: a table cell.
-    fn contained(&mut self, nodes: &[Node], frame: &Frame, lines: Range<usize>) -> Stack {
+    fn contained(&mut self, nodes: &[Node], frame: &Frame) -> Stack {
         let mut floats = Vec::new();
-        let mut stack = self.nodes(nodes, frame, lines, &mut floats);
+        let mut stack = self.nodes(nodes, frame, 0..0, &mut floats);
         stack.clear(&floats);
         stack
     }
@@ -368,7 +388,7 @@ impl Painter<'_, '_> {
     ) -> Stack {
         let mut stack = Stack::default();
         for node in nodes {
-            let node_lines = self.lines_of(&node.source);
+            let node_lines = node.lines.clone();
             self.flush_active(lines.start..node_lines.start, &mut stack);
             shift_floats(floats, stack.gap(outer_margins(node, frame.in_list).0));
             self.node(node, frame, floats, &mut stack);
@@ -439,10 +459,11 @@ impl Painter<'_, '_> {
 
     fn source_line(&self, index: usize) -> (AnyElement, f32) {
         let row = &self.view.document.rows()[index];
+        let start = row.source.start;
         let visual = row_visual(self.view, index, self.focused);
         let shaped = ShapedTextElement::new(
             self.cx.entity(),
-            TextKey::Row(index),
+            index,
             visual.text,
             visual.runs,
             visual.font_size,
@@ -463,7 +484,7 @@ impl Painter<'_, '_> {
                 MouseButton::Left,
                 self.cx
                     .listener(move |this, event: &MouseDownEvent, window, cx| {
-                        this.on_row_mouse_down(index, event, window, cx)
+                        this.on_block_mouse_down(start, event, window, cx)
                     }),
             )
             .into_any_element();
@@ -471,7 +492,7 @@ impl Painter<'_, '_> {
     }
 
     fn node(&mut self, node: &Node, frame: &Frame, floats: &mut Vec<Float>, stack: &mut Stack) {
-        let lines = self.lines_of(&node.source);
+        let lines = node.lines.clone();
         let (top, bottom) = outer_margins(node, frame.in_list);
         let container = matches!(
             node.kind,
@@ -483,19 +504,8 @@ impl Painter<'_, '_> {
                 | NodeKind::HeadingGroup { .. }
         );
 
-        if let NodeKind::Table(table) = &node.kind
-            && table.markdown
-            && self.touches_active(&lines)
-        {
-            self.shown.extend(lines.clone());
-            let block = self.view.document.rows()[lines.start].block;
-            let element = table_element(self.view, self.cx.entity(), block, self.cx);
-            let height = lines.len() as f32 * (frame.style.line_height + 2.0 * CELL_PADDING_Y);
-            shift_floats(floats, height);
-            stack.push(element, top, bottom, height);
-            return;
-        }
-        if !container && self.touches_active(&lines) {
+        let editing = !container && self.touches_active(&lines);
+        if editing && self.is_source(node) {
             // Several blocks can share the active lines (all the tags of one
             // HTML block); the source is drawn once, in place of the first.
             let run = self.active_run(&lines);
@@ -508,7 +518,7 @@ impl Painter<'_, '_> {
             {
                 // Keep the pictures in view while their markup is edited.
                 let layout = self.flow_layout(flow, frame, &[]);
-                let element = self.flow_element(&layout, node.source.start);
+                let element = self.flow_element(&layout, node);
                 shift_floats(floats, layout.height);
                 stack.push(element, top, 4.0, layout.height);
                 top = 0.0;
@@ -518,13 +528,16 @@ impl Painter<'_, '_> {
             stack.push(element, top, bottom, height);
             return;
         }
+        if editing {
+            self.shown.extend(lines.clone());
+        }
 
         let (element, height) = match &node.kind {
             NodeKind::Paragraph(flow) => {
-                let layout = self.flow_layout(flow, frame, floats);
+                let layout = self.text_layout(flow, node, frame, floats);
                 *floats = layout.floats.clone();
                 shift_floats(floats, layout.height);
-                let element = self.flow_element(&layout, node.source.start);
+                let element = self.flow_element(&layout, node);
                 if layout.height == 0.0 {
                     stack.push_empty(element, top, bottom);
                     return;
@@ -536,7 +549,7 @@ impl Painter<'_, '_> {
                     style: FlowStyle::heading(*level, frame.style),
                     ..frame.clone()
                 };
-                let layout = self.flow_layout(content, &inner, floats);
+                let layout = self.text_layout(content, node, &inner, floats);
                 let ruled = *level <= 2 && !frame.in_summary;
                 let padding = if ruled {
                     inner.style.font_size * 0.3
@@ -554,7 +567,7 @@ impl Painter<'_, '_> {
                             .border_b_1()
                             .border_color(theme::border())
                     })
-                    .child(self.flow_element(&layout, node.source.start))
+                    .child(self.flow_element(&layout, node))
                     .into_any_element();
                 (element, height)
             }
@@ -572,7 +585,7 @@ impl Painter<'_, '_> {
                         };
                         self.table(table, node, &inner)
                     }
-                    _ => self.rule(node.source.start),
+                    _ => self.rule(node, width),
                 };
                 shift_floats(floats, height);
                 let element = div().pl(px(left)).pr(px(right)).child(element);
@@ -599,12 +612,63 @@ impl Painter<'_, '_> {
         stack.push(element, top, bottom, height);
     }
 
-    fn rule(&self, start: usize) -> (AnyElement, f32) {
+    /// Whether a block shows its source while it is edited.
+    fn is_source(&self, node: &Node) -> bool {
+        let document = &self.view.document;
+        let html = document
+            .rows()
+            .get(node.lines.start)
+            .and_then(|row| document.block(row.block))
+            .is_some_and(is_html);
+        html || match &node.kind {
+            NodeKind::Paragraph(flow) | NodeKind::Heading { content: flow, .. } => has_images(flow),
+            _ => false,
+        }
+    }
+
+    /// A line across the page. While the caret is on it, its source is written
+    /// over it, which leaves everything around it where it was.
+    fn rule(&mut self, node: &Node, width: f32) -> (AnyElement, f32) {
+        let editing = self.touches_active(&node.lines);
+        let line = &self.view.document.rows()[node.lines.start].source;
+        let source = if editing {
+            line.clone()
+        } else {
+            line.end..line.end
+        };
+        let style = InlineStyle {
+            marker: true,
+            ..InlineStyle::default()
+        };
+        let flow = plain_flow(self.view.document.source(), source, style);
+        let constraints = FlowConstraints {
+            width,
+            style: FlowStyle::body(),
+            floats: Vec::new(),
+        };
+        let layout = Rc::new(layout_flow(&flow, &constraints, self.window, self.cx));
+        let top = (RULE_HEIGHT - layout.height) / 2.0;
         let element = div()
             .w_full()
             .h(px(RULE_HEIGHT))
             .bg(theme::border())
-            .on_mouse_down(MouseButton::Left, self.caret_listener(start))
+            .relative()
+            .child(
+                div()
+                    .absolute()
+                    .top(px(top))
+                    .left(px(0.0))
+                    .when(editing, |element| {
+                        element.pr(px(8.0)).child(
+                            div()
+                                .absolute()
+                                .size_full()
+                                .w(px(layout.right_edge() + 8.0))
+                                .bg(theme::background()),
+                        )
+                    })
+                    .child(self.flow_element(&layout, node)),
+            )
             .into_any_element();
         (element, RULE_HEIGHT)
     }
@@ -717,7 +781,7 @@ impl Painter<'_, '_> {
     ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
         self.cx
             .listener(move |this, event: &MouseDownEvent, window, cx| {
-                this.on_flow_mouse_down(fallback, event, window, cx);
+                this.on_block_mouse_down(fallback, event, window, cx);
             })
     }
 
@@ -743,25 +807,91 @@ impl Painter<'_, '_> {
         layout
     }
 
-    fn flow_element(&self, layout: &Rc<FlowLayout>, source: usize) -> AnyElement {
-        let line = self.view.document.line_of(source);
+    /// Lay out a block's text, with the markers beside the caret if it is the
+    /// block being edited.
+    fn text_layout(
+        &mut self,
+        flow: &Flow,
+        node: &Node,
+        frame: &Frame,
+        floats: &[Float],
+    ) -> Rc<FlowLayout> {
+        if !self.touches_active(&node.lines) {
+            return self.flow_layout(flow, frame, floats);
+        }
+        let view = self.view;
+        let live = view.document.live_flow(
+            flow,
+            node.lines.clone(),
+            &view.shown.focus,
+            &view.shown.breaks,
+        );
+        self.lay_out(&live, frame, floats)
+    }
+
+    /// Lay out a flow that is only good for this frame.
+    fn lay_out(&mut self, flow: &Flow, frame: &Frame, floats: &[Float]) -> Rc<FlowLayout> {
+        let constraints = FlowConstraints {
+            width: frame.width,
+            style: frame.style,
+            floats: floats.to_vec(),
+        };
+        Rc::new(layout_flow(flow, &constraints, self.window, self.cx))
+    }
+
+    fn flow_element(&self, layout: &Rc<FlowLayout>, node: &Node) -> AnyElement {
+        let line = node.lines.start;
         div()
             .debug_selector(move || format!("md-row-{line}"))
             .w_full()
-            .child(FlowElement {
-                view: self.cx.entity(),
-                layout: layout.clone(),
-                selection: self.view.selection(),
-            })
-            .on_mouse_down(MouseButton::Left, self.caret_listener(source))
+            .child(self.painted(layout.clone(), self.is_editing(&node.lines)))
+            .on_mouse_down(MouseButton::Left, self.caret_listener(node.source.start))
             .into_any_element()
     }
 
-    fn code_layout(&mut self, code: &CodeBlock, key: usize) -> Rc<FlowLayout> {
+    /// A layout as an element, with whatever of the selection is in it.
+    ///
+    /// `editing` says this is the text that is drawn around the caret. Without
+    /// that the caret is only here if it is on some text that is: while the
+    /// mouse button is down it can be in any block.
+    fn painted(&self, layout: Rc<FlowLayout>, editing: bool) -> FlowElement {
+        let view = self.view;
+        let caret = view.caret();
+        let here = self.focused
+            && view.active_block.is_some()
+            && (editing || (view.editor.dragging && layout.distance(caret) == 0));
+        FlowElement {
+            view: self.cx.entity(),
+            layout,
+            selection: view.selection(),
+            caret: here.then_some(caret),
+            marked: view.editor.marked.clone(),
+            scroller: None,
+        }
+    }
+
+    fn code_layout(&mut self, code: &CodeBlock, node: &Node) -> Rc<FlowLayout> {
+        if self.touches_active(&node.lines) {
+            let view = self.view;
+            let document = &view.document;
+            let fence = |line: usize| {
+                let row = document.rows().get(line)?;
+                let written = &document.source()[row.source.clone()];
+                let start = written.find(['`', '~'])?;
+                (row.kind == RowKind::Fence).then(|| SourceLine {
+                    text: &written[start..],
+                    start: row.source.start + start,
+                })
+            };
+            let (first, last) = (node.lines.start, node.lines.end - 1);
+            let closing = (last > first).then(|| fence(last)).flatten();
+            return Rc::new(layout_code(code, (fence(first), closing), self.window));
+        }
+        let key = node.source.start;
         if let Some(layout) = self.view.page_cache.borrow().codes.get(&key) {
             return layout.clone();
         }
-        let layout = Rc::new(layout_code(code, self.window));
+        let layout = Rc::new(layout_code(code, (None, None), self.window));
         self.view
             .page_cache
             .borrow_mut()
@@ -772,9 +902,21 @@ impl Painter<'_, '_> {
 
     fn code(&mut self, code: &CodeBlock, node: &Node) -> (AnyElement, f32) {
         let start = node.source.start;
-        let layout = self.code_layout(code, start);
-        let first_line = self.view.document.line_of(start);
-        let height = layout.height + 2.0 * CODE_PADDING;
+        let layout = self.code_layout(code, node);
+        let first_line = node.lines.start;
+        // Fences are written in the padding, so showing them moves nothing.
+        let height = code.lines.len() as f32 * CODE_LINE_HEIGHT + 2.0 * CODE_PADDING;
+        let fences = ((layout.height - code.lines.len() as f32 * CODE_LINE_HEIGHT) / FENCE_HEIGHT)
+            .round() as usize;
+        let handle = self
+            .view
+            .code_scrolls
+            .borrow_mut()
+            .entry(start)
+            .or_default()
+            .clone();
+        let mut text = self.painted(layout.clone(), self.is_editing(&node.lines));
+        text.scroller = Some(handle.clone());
         let mut scroller = div()
             .id(("md-code", start))
             .debug_selector(move || format!("md-row-{first_line}"))
@@ -782,18 +924,17 @@ impl Painter<'_, '_> {
             .rounded(px(6.0))
             .bg(theme::code_surface())
             .overflow_x_scroll()
+            .track_scroll(&handle)
             .on_mouse_down(MouseButton::Left, self.caret_listener(start))
             .child(
                 // The padding is part of what scrolls, so the end of a long
                 // line gets the same space as its start.
                 div()
-                    .p(px(CODE_PADDING))
+                    .px(px(CODE_PADDING))
+                    .pt(px(if fences > 0 { 0.0 } else { CODE_PADDING }))
+                    .pb(px(if fences > 1 { 0.0 } else { CODE_PADDING }))
                     .w(px(layout.width + 2.0 * CODE_PADDING))
-                    .child(FlowElement {
-                        view: self.cx.entity(),
-                        layout,
-                        selection: self.view.selection(),
-                    }),
+                    .child(text),
             );
         // Without this a vertical wheel turns into a sideways scroll here
         // instead of moving the page.
@@ -817,7 +958,7 @@ impl Painter<'_, '_> {
         };
         let mut stack = Stack::default();
         for (index, item) in items.iter().enumerate() {
-            let item_lines = self.lines_of(&item.source);
+            let item_lines = item.lines.clone();
             self.flush_active(lines.start..item_lines.start, &mut stack);
             let mut top = leading(&item.children, true);
             if index > 0 {
@@ -827,12 +968,20 @@ impl Painter<'_, '_> {
             shift_floats(floats, stack.gap(top));
 
             let first_line = item_lines.start;
-            let editing = self.active.contains(&first_line);
+            // The source of an item has its marker in it already.
+            let source = self.active.contains(&first_line)
+                && item
+                    .children
+                    .first()
+                    .is_some_and(|child| self.is_source(child));
             let insets = (indent, 0.0);
-            let content = self.inset_nodes(&item.children, &inner, item_lines, floats, insets);
+            let mut content = self.inset_nodes(&item.children, &inner, item_lines, floats, insets);
+            if content.elements.is_empty() {
+                content = self.empty_item(item, &inner);
+            }
             // An item without content is still a line with a marker on it.
             let height = content.height.max(frame.style.line_height);
-            let gutter = self.marker(&item.marker, first_line, editing, frame);
+            let gutter = self.marker(&item.marker, first_line, source, frame);
             let element = div()
                 .flex()
                 .flex_row()
@@ -852,7 +1001,25 @@ impl Painter<'_, '_> {
         (element.into_any_element(), stack.height)
     }
 
-    fn marker(&self, marker: &Marker, line: usize, editing: bool, frame: &Frame) -> Div {
+    /// A place to click on an item without any text.
+    fn empty_item(&mut self, item: &ListItem, frame: &Frame) -> Stack {
+        let document = &self.view.document;
+        let at = document.content_start(item.lines.start);
+        let flow = plain_flow(document.source(), at..at, InlineStyle::default());
+        let layout = self.lay_out(&flow, frame, &[]);
+        let height = layout.height;
+        let node = Node {
+            kind: NodeKind::Paragraph(flow),
+            source: at..at,
+            lines: item.lines.clone(),
+            margin: false,
+        };
+        let mut stack = Stack::default();
+        stack.push(self.flow_element(&layout, &node), 0.0, 0.0, height);
+        stack
+    }
+
+    fn marker(&self, marker: &Marker, line: usize, source: bool, frame: &Frame) -> Div {
         let style = frame.style;
         let gutter = div()
             .w(px(frame.indent))
@@ -893,12 +1060,12 @@ impl Painter<'_, '_> {
                         MouseButton::Left,
                         self.cx.listener(move |this, _event, _window, cx| {
                             cx.stop_propagation();
-                            this.toggle_task(line, cx)
+                            this.toggle_tasks(line..line + 1, cx)
                         }),
                     ),
             );
         }
-        if editing {
+        if source {
             return gutter;
         }
         match marker {
@@ -1026,9 +1193,7 @@ impl Painter<'_, '_> {
         };
         let mut stack = Stack::default();
         self.flush_active(lines.start..first_line + 1, &mut stack);
-        let summary_active = summary
-            .iter()
-            .any(|node| self.touches_active(&self.lines_of(&node.source)));
+        let summary_active = summary.iter().any(|node| self.touches_active(&node.lines));
         if !summary_active {
             let insets = (DETAILS_MARKER, 0.0);
             let nothing = first_line..first_line;
@@ -1091,8 +1256,6 @@ impl Painter<'_, '_> {
         let mut frame = frame.clone();
         frame.style.tabular = true;
         let frame = &frame;
-        let widths = self.column_widths(table, frame);
-        let total: f32 = widths.iter().sum::<f32>() + 1.0;
         let grid = table
             .markdown
             .then(|| {
@@ -1104,6 +1267,8 @@ impl Painter<'_, '_> {
                     .position(|table| table.lines.start == line)
             })
             .flatten();
+        let widths = self.column_widths(table, grid, frame);
+        let total: f32 = widths.iter().sum::<f32>() + 1.0;
 
         // Which columns a cell from an earlier row still covers.
         let mut covered = vec![0usize; table.columns];
@@ -1182,8 +1347,28 @@ impl Painter<'_, '_> {
             in_list: false,
             ..frame.clone()
         };
-        let lines = self.lines_of(&cell.source);
-        let content = self.contained(&cell.children, &inner, lines);
+        let position = grid.map(|table| CellPosition {
+            table,
+            row,
+            column: cell.column,
+        });
+        // The caret is in one cell of the row, so the others are not being
+        // edited even though they are on its line.
+        let active = std::mem::take(&mut self.active);
+        let fresh = position.and_then(|position| self.cell_flow(cell, position));
+        let content = match &fresh {
+            Some(flow) => {
+                let layout = self.lay_out(flow, &inner, &[]);
+                let editing = self.cell == position && self.view.cell == position;
+                let mut stack = Stack::default();
+                let height = layout.height;
+                let element = self.painted(layout, editing).into_any_element();
+                stack.push(element, 0.0, 0.0, height);
+                stack
+            }
+            None => self.contained(&cell.children, &inner),
+        };
+        self.active = active;
         // Nothing outside the cell collapses with its first margin.
         let top = leading(&cell.children, false);
         let height = top + content.height + 2.0 * CELL_PADDING_Y + 1.0;
@@ -1217,7 +1402,8 @@ impl Painter<'_, '_> {
                     move |this, event: &MouseDownEvent, window, cx| {
                         if event.button == MouseButton::Left {
                             cx.stop_propagation();
-                            this.on_cell_mouse_down(table, row, column, event, window, cx);
+                            let cell = CellPosition { table, row, column };
+                            this.on_cell_mouse_down(cell, event, window, cx);
                         }
                     },
                 ))
@@ -1229,7 +1415,39 @@ impl Painter<'_, '_> {
         (element, height)
     }
 
-    fn column_widths(&mut self, table: &RenderTable, frame: &Frame) -> Vec<f32> {
+    /// The text of a Markdown table's cell, when it is not simply the one that
+    /// was rendered: the cell is being edited, or it is empty and needs a place
+    /// for the caret.
+    fn cell_flow(&self, cell: &RenderCell, position: CellPosition) -> Option<Flow> {
+        let view = self.view;
+        let source = view.cell_source(position)?;
+        let editing = self.cell == Some(position);
+        let rendered = match cell.children.as_slice() {
+            [node] => match &node.kind {
+                NodeKind::Paragraph(flow) if !has_images(flow) => Some(flow),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(flow) = rendered {
+            let live = || (view.document).live_text(flow, source, &view.shown.focus, &[]);
+            return editing.then(live);
+        }
+        if !editing && !cell.children.is_empty() {
+            return None;
+        }
+        let table = view.document.tables().get(position.table)?;
+        let mut flow = plain_flow(view.document.source(), source, InlineStyle::default());
+        flow.alignment = table.alignments.get(position.column).copied()?;
+        Some(flow)
+    }
+
+    fn column_widths(
+        &mut self,
+        table: &RenderTable,
+        grid: Option<usize>,
+        frame: &Frame,
+    ) -> Vec<f32> {
         let chrome = 2.0 * CELL_PADDING_X + 1.0;
         let blank = Column {
             min: chrome,
@@ -1238,12 +1456,24 @@ impl Painter<'_, '_> {
         };
         let mut columns = vec![blank; table.columns];
         let mut spanning = Vec::new();
-        for cell in table.rows.iter().flat_map(|row| &row.cells) {
+        let cells = table
+            .rows
+            .iter()
+            .enumerate()
+            .flat_map(|(index, row)| row.cells.iter().map(move |cell| (index, cell)));
+        for (row, cell) in cells {
             let style = FlowStyle {
                 tabular: true,
                 ..frame.style
             };
-            let content = self.measure_nodes(&cell.children, style);
+            let fresh = grid.and_then(|table| {
+                let column = cell.column;
+                self.cell_flow(cell, CellPosition { table, row, column })
+            });
+            let content = match &fresh {
+                Some(flow) => measure_flow(flow, style, self.window, self.cx),
+                None => self.measure_nodes(&cell.children, style),
+            };
             let mut wants = Column {
                 min: content.min + chrome,
                 max: content.max + chrome,
@@ -1299,7 +1529,7 @@ impl Painter<'_, '_> {
                 self.measure_flow(content, FlowStyle::heading(*level, style))
             }
             NodeKind::Code(code) => {
-                let width = self.code_layout(code, node.source.start).width;
+                let width = self.code_layout(code, node).width;
                 let width = width + 2.0 * CODE_PADDING;
                 Intrinsic {
                     min: width.min(160.0),
@@ -1327,7 +1557,7 @@ impl Painter<'_, '_> {
                     indent: LIST_INDENT,
                     in_summary: false,
                 };
-                let max = self.column_widths(table, &frame).iter().sum::<f32>() + 1.0;
+                let max = self.column_widths(table, None, &frame).iter().sum::<f32>() + 1.0;
                 Intrinsic {
                     min: max.min(160.0),
                     max,

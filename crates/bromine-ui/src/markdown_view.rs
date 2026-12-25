@@ -1,42 +1,43 @@
 //! The Markdown editor.
 //!
-//! Markdown is shown as prose with its punctuation hidden, except on the block
-//! the caret is in. That is the Bear arrangement: reading is quiet, and editing
-//! reveals exactly the markers around what is being edited, in place. The source
-//! is the only truth; every edit reparses the document, so row N stays line N
-//! and a click can always be turned back into a byte offset.
+//! Markdown is shown as prose with its punctuation hidden, except for the
+//! markers of the words the caret is in. That is the Bear arrangement: the page
+//! looks the same while it is written as when it is read, and nothing moves
+//! because the caret arrived. The source is the only truth; every edit reparses
+//! the document, so row N stays line N and a click can always be turned back
+//! into a byte offset.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bromine_core::{
-    Alignment, BlockId, CellPosition, CoreError, EditKind, Location, MarkdownDocument, Row,
-    RowKind, UndoOutcome,
+    BlockId, CellPosition, CoreError, EditKind, InlineFormat, LineFormat, Location,
+    MarkdownDocument, Node,
 };
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, Div, Element, ElementId, Entity,
-    EntityInputHandler, FocusHandle, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle,
-    SharedString, Style, Task, UTF16Selection, Window, div, point, prelude::*, px, relative, size,
-    uniform_list,
+    AnyElement, Bounds, Context, Div, EntityInputHandler, FocusHandle, IntoElement, MouseButton,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, SharedString, Task,
+    UTF16Selection, Window, div, prelude::*, px, size, uniform_list,
 };
 
+mod editing;
+#[cfg(test)]
+mod live_tests;
+mod motion;
+
+use self::editing::Extent;
+use self::motion::Press;
 use crate::csv_grid::plural;
-use crate::editor::{self, EditorState, TextInputBridge};
+use crate::editor::{self, EditorState, InputBridgeElement};
 use crate::markdown_flow::FlowRecord;
 use crate::markdown_page::{PageCache, page_elements};
-use crate::markdown_row::{
-    CellLayouts, RowLayouts, TextKey, row_display_offset, row_source_offset,
-};
-use crate::text_actions::{
-    Backspace, Copy, Cut, Delete, DocumentEnd, DocumentStart, Down, End, Enter, Home, Left,
-    Outdent, Paste, Redo, Right, SelectAll, SelectDown, SelectEnd, SelectHome, SelectLeft,
-    SelectRight, SelectUp, SelectWordLeft, SelectWordRight, Tab, ToggleBold, ToggleItalic, Undo,
-    Up, WordLeft, WordRight,
-};
+use crate::markdown_row::{RowLayouts, TextLayoutRecord};
+use crate::markdown_table::table_controls;
+use crate::text_actions::*;
 use crate::theme;
 
 /// The widest the prose column gets. Past this, long lines become hard to track
@@ -45,10 +46,6 @@ use crate::theme;
 /// This is the width of a README on a GitHub repository page, so lines, rows of
 /// badges, and wide tables break where their author saw them break.
 pub(crate) const COLUMN_MAX_WIDTH: f32 = 894.0;
-
-/// How far from any text a click still finds it. This covers the padding of
-/// code blocks and table cells.
-const CLICK_REACH: f32 = 32.0;
 
 /// The padding between the column and the window edge.
 const COLUMN_PADDING: f32 = 32.0;
@@ -69,6 +66,22 @@ fn distance(bounds: &Bounds<Pixels>, position: Point<Pixels>) -> f32 {
     f32::from(beside.max(px(0.0)) + above.max(px(0.0)))
 }
 
+/// What the page is drawn around.
+///
+/// This stays as it was while a mouse button is down. The markers beside the
+/// caret take room, and text must not move under the pointer in the middle of a
+/// click or a drag.
+#[derive(Default)]
+pub(crate) struct Shown {
+    pub page: Arc<Vec<Node>>,
+    /// Where the caret is, unless the page is only being read.
+    pub caret: Option<usize>,
+    pub focus: Range<usize>,
+    /// The line breaks drawn as line breaks, although Markdown makes them into
+    /// spaces. They are the ones typed since the caret came to this block.
+    pub breaks: Vec<usize>,
+}
+
 pub struct MarkdownView {
     location: Location,
     focus_handle: FocusHandle,
@@ -76,12 +89,26 @@ pub struct MarkdownView {
     pub(crate) editor: EditorState,
     pub(crate) active_block: Option<BlockId>,
     pub(crate) cell: Option<CellPosition>,
+    pub(crate) shown: Shown,
+    /// Line breaks typed in the block the caret is in. See [`Shown::breaks`].
+    breaks: Vec<usize>,
+    /// Whether the last edit added or removed a line.
+    breaks_moved: bool,
+    /// The block `breaks` are in.
+    breaks_block: Option<BlockId>,
+    /// Whether the caret is where it is because of an edit.
+    typed: bool,
+    /// Whether the next frame should bring the caret into view.
+    follow_caret: bool,
+    press: Press,
+    drag_scroll: Option<Task<()>>,
     pub(crate) row_layouts: RowLayouts,
-    pub(crate) cell_layouts: CellLayouts,
     /// The flows the last frame painted. Unlike the rows above, these are not
     /// tied to one source line.
     flows: Vec<FlowRecord>,
     pub(crate) page_cache: RefCell<PageCache>,
+    /// How far each code block is scrolled sideways, by where it starts.
+    pub(crate) code_scrolls: RefCell<HashMap<usize, ScrollHandle>>,
     /// The `<details>` sections, counted from the top, that are not in the
     /// state the document opens them in.
     pub(crate) toggled_details: HashSet<usize>,
@@ -120,24 +147,35 @@ impl MarkdownView {
             Location::Untitled(_) => document.block_of_offset(0),
         };
 
-        Self {
+        let start = document.caret_stop(0);
+        let mut view = Self {
             location,
             focus_handle: cx.focus_handle(),
             document,
-            editor: EditorState::new(0),
+            editor: EditorState::new(start),
             active_block,
             cell: None,
+            shown: Shown::default(),
+            breaks: Vec::new(),
+            breaks_moved: false,
+            breaks_block: None,
+            typed: false,
+            follow_caret: false,
+            press: Press::default(),
+            drag_scroll: None,
             row_layouts: RowLayouts::default(),
-            cell_layouts: CellLayouts::default(),
             flows: Vec::new(),
             page_cache: RefCell::default(),
+            code_scrolls: RefCell::default(),
             toggled_details: HashSet::new(),
             opened_at: Instant::now(),
             animation: None,
             scroll: ScrollHandle::new(),
             save_error: None,
             read_only,
-        }
+        };
+        view.settle();
+        view
     }
 
     /// The file this document is in, or its working name.
@@ -211,20 +249,9 @@ impl MarkdownView {
         cx.notify();
     }
 
-    /// Record the shaped layout of a row or cell for click and IME mapping.
-    pub(crate) fn record_text_layout(
-        &mut self,
-        key: TextKey,
-        record: crate::markdown_row::TextLayoutRecord,
-    ) {
-        match key {
-            TextKey::Row(index) => {
-                self.row_layouts.insert(index, record);
-            }
-            TextKey::Cell { .. } => {
-                self.cell_layouts.insert(key, record);
-            }
-        }
+    /// Record the shaped layout of a row for click and IME mapping.
+    pub(crate) fn record_row(&mut self, row: usize, record: TextLayoutRecord) {
+        self.row_layouts.insert(row, record);
     }
 
     pub(crate) fn record_flow(&mut self, record: FlowRecord) {
@@ -263,576 +290,49 @@ impl MarkdownView {
         // block or the click would seem to do nothing.
         self.active_block = None;
         self.cell = None;
+        self.settle();
         self.page_cache.borrow_mut().forget_heights();
         cx.notify();
     }
 
-    /// The source offset under a point on the rendered page, or nearest to it
-    /// when the point is in the space around some text.
-    fn flow_offset(&self, position: Point<Pixels>, reach: f32) -> Option<usize> {
-        self.flows
-            .iter()
-            .map(|record| (distance(&record.bounds, position), record))
-            .filter(|(distance, _)| *distance < reach)
-            .min_by(|(a, _), (b, _)| a.total_cmp(b))
-            .and_then(|(_, record)| {
-                record
-                    .layout
-                    .source_for_point(position - record.bounds.origin)
-            })
-    }
-
-    /// A click in the space between blocks, or below the last one, goes to the
-    /// text nearest to it. Whatever has a use for a click stops it before here.
-    fn on_page_mouse_down(
-        &mut self,
-        event: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let row = self
-            .row_layouts
-            .iter()
-            .map(|(row, record)| (distance(&record.bounds, event.position), *row))
-            .min_by(|(a, _), (b, _)| a.total_cmp(b));
-        let nearer = self
-            .flows
-            .iter()
-            .any(|record| Some(distance(&record.bounds, event.position)) < row.map(|(at, _)| at));
-        match row {
-            Some((_, row)) if !nearer => self.on_row_mouse_down(row, event, window, cx),
-            _ => {
-                let caret = self.editor.caret;
-                let offset = self.flow_offset(event.position, f32::MAX);
-                self.on_flow_mouse_down(offset.unwrap_or(caret), event, window, cx);
-            }
-        }
-    }
-
-    pub(crate) fn on_flow_mouse_down(
-        &mut self,
-        fallback: usize,
-        event: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.read_only.is_some() {
-            return;
-        }
-        cx.stop_propagation();
-        self.focus(window);
-        self.document.break_undo_group();
-        self.editor.dragging = true;
-        let offset = self
-            .flow_offset(event.position, CLICK_REACH)
-            .unwrap_or(fallback);
-        if event.modifiers.shift {
-            self.editor.select_to(offset);
-        } else {
-            self.editor.move_to(offset);
-        }
-        self.refresh_active();
-        cx.notify();
-    }
-
+    /// Find the block and the table cell the caret is in.
     fn refresh_active(&mut self) {
         self.active_block = self.document.block_of_offset(self.editor.caret);
         self.cell = self.document.cell_at_offset(self.editor.caret);
     }
 
-    fn current_cell(&self) -> Option<(CellPosition, Range<usize>)> {
-        let position = self.cell?;
-        let cell = self
-            .document
-            .tables()
-            .get(position.table)?
-            .cell(position.row, position.column)?;
-        Some((position, cell.source.clone()))
-    }
-
-    /// Apply an edit, keeping a table cell's pipes out of reach.
-    ///
-    /// A cell's source range excludes its pipes and padding, so a selection that
-    /// starts in one cell and ends in another is clamped to the cell the caret
-    /// is in. That is the only place an edit can safely land.
-    fn apply_edit(&mut self, range: Range<usize>, text: &str, kind: EditKind) -> usize {
-        let range = range.start.min(self.document.text().len())
-            ..range
-                .end
-                .min(self.document.text().len())
-                .max(range.start.min(self.document.text().len()));
-        let before = self.editor.caret;
-
-        if let Some((position, cell)) = self.current_cell() {
-            let start = range.start.clamp(cell.start, cell.end);
-            let end = range.end.clamp(cell.start, cell.end).max(start);
-            if let Some(edit) = self.document.replace_cell(
-                position,
-                start - cell.start..end - cell.start,
-                text,
-                before,
-                kind,
-            ) {
-                return edit.caret;
-            }
-            return self.editor.caret;
-        }
-
-        self.document
-            .replace(range.clone(), text, before, range.start + text.len(), kind)
-    }
-
-    fn after_edit(&mut self, caret: usize, cx: &mut Context<Self>) {
-        self.editor.marked = None;
-        self.editor.move_to(caret.min(self.document.text().len()));
-        self.refresh_active();
-        cx.notify();
-    }
-
-    fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        if self.read_only.is_some() {
-            return;
-        }
-        let caret = self.apply_edit(self.editor.selection(), text, EditKind::Typing);
-        self.after_edit(caret, cx);
-    }
-
-    pub(crate) fn on_row_mouse_down(
-        &mut self,
-        row: usize,
-        event: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.read_only.is_some() {
-            return;
-        }
-        cx.stop_propagation();
-        self.focus(window);
-        self.document.break_undo_group();
-        self.editor.dragging = true;
-        let offset = self.offset_for_row_position(row, event.position);
-        if event.modifiers.shift {
-            self.editor.select_to(offset);
-        } else {
-            self.editor.move_to(offset);
-        }
-        self.refresh_active();
-        cx.notify();
-    }
-
-    pub(crate) fn on_cell_mouse_down(
-        &mut self,
-        table: usize,
-        row: usize,
-        column: usize,
-        event: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.read_only.is_some() {
-            return;
-        }
-        cx.stop_propagation();
-        self.focus(window);
-        self.document.break_undo_group();
-        self.editor.dragging = true;
-        let position = CellPosition { table, row, column };
-        let offset = self
-            .cell_layouts
-            .get(&TextKey::Cell { table, row, column })
-            .and_then(|record| {
-                if !record.bounds.contains(&event.position) {
-                    return None;
-                }
-                let local = event.position - record.bounds.origin;
-                let display = match record
-                    .line
-                    .closest_index_for_position(local, record.line_height)
-                {
-                    Ok(index) | Err(index) => index,
-                };
-                let cell = self.document.tables().get(table)?.cell(row, column)?;
-                Some((cell.source.start + display).min(cell.source.end))
-            })
-            .or_else(|| {
-                let cell = self.document.tables().get(table)?.cell(row, column)?;
-                let offset = self.flow_offset(event.position, CLICK_REACH);
-                Some(offset.map_or(cell.source.start, |offset| {
-                    offset.clamp(cell.source.start, cell.source.end)
-                }))
-            })
-            .unwrap_or(0);
-
-        self.cell = Some(position);
-        self.active_block = self.document.block_of_offset(offset);
-        self.editor.move_to(offset);
-        cx.notify();
-    }
-
-    fn offset_for_row_position(&self, row: usize, position: Point<Pixels>) -> usize {
-        if let Some(record) = self.row_layouts.get(&row)
-            && record.bounds.contains(&position)
-        {
-            let local = position - record.bounds.origin;
-            let display = match record.line.index_for_position(local, record.line_height) {
-                Ok(index) | Err(index) => index,
-            };
-            return row_source_offset(self, row, display);
-        }
-        self.document
-            .rows()
-            .get(row)
-            .map(|row| row.source.start)
-            .unwrap_or(0)
-    }
-
-    fn offset_for_position(&self, position: Point<Pixels>) -> usize {
-        for (row, record) in &self.row_layouts {
-            if record.bounds.contains(&position) {
-                let local = position - record.bounds.origin;
-                let display = match record
-                    .line
-                    .closest_index_for_position(local, record.line_height)
-                {
-                    Ok(index) | Err(index) => index,
-                };
-                return row_source_offset(self, *row, display);
-            }
-        }
-        for (key, record) in &self.cell_layouts {
-            if !record.bounds.contains(&position) {
-                continue;
-            }
-            let TextKey::Cell { table, row, column } = *key else {
-                continue;
-            };
-            let local = position - record.bounds.origin;
-            let display = match record
-                .line
-                .closest_index_for_position(local, record.line_height)
-            {
-                Ok(index) | Err(index) => index,
-            };
-            if let Some(cell) = self
-                .document
-                .tables()
-                .get(table)
-                .and_then(|table| table.cell(row, column))
-            {
-                return (cell.source.start + display).min(cell.source.end);
-            }
-        }
-        self.flow_offset(position, CLICK_REACH)
-            .unwrap_or(self.editor.caret)
-    }
-
-    fn vertical(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
-        let line = self.document.line_of(self.editor.caret);
-        let last = self.document.rows().len().saturating_sub(1);
-        let target_line = (line as isize + delta).clamp(0, last as isize) as usize;
-
-        let desired = self.editor.desired_x.unwrap_or_else(|| {
-            let x = self
-                .row_layouts
-                .get(&line)
-                .and_then(|record| {
-                    let display = row_display_offset(self, line, self.editor.caret);
-                    record
-                        .line
-                        .position_for_index(display, record.line_height)
-                        .map(|position| f32::from(position.x))
-                })
-                .unwrap_or(0.0);
-            self.editor.desired_x = Some(x);
-            x
-        });
-
-        let target = self
-            .row_layouts
-            .get(&target_line)
-            .map(|record| {
-                let position = point(px(desired), record.line_height / 2.0);
-                let display = match record
-                    .line
-                    .closest_index_for_position(position, record.line_height)
-                {
-                    Ok(index) | Err(index) => index,
-                };
-                row_source_offset(self, target_line, display)
-            })
-            .or_else(|| {
-                let source = &self.document.rows().get(target_line)?.source;
-                self.flows
-                    .iter()
-                    .find_map(|record| record.layout.source_near(px(desired), source))
-                    .or(Some(source.start))
-            })
-            .unwrap_or(0);
-
-        self.document.break_undo_group();
-        if extend {
-            self.editor.select_to(target);
-        } else {
-            self.editor.move_to(target);
-        }
-        self.editor.desired_x = Some(desired);
-        self.refresh_active();
-        cx.notify();
-    }
-
-    fn navigate_cell(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let Some(position) = self.cell else {
-            return;
+    /// Draw the page around the caret as it now is. Anything that changes the
+    /// document has to end with this, because the page is a copy of it.
+    fn settle(&mut self) {
+        let caret = self.active_block.map(|_| self.editor.caret);
+        let page = match caret {
+            Some(caret) => self.document.page_at(caret, self.typed),
+            None => self.document.page().clone(),
         };
-        let Some(table) = self.document.tables().get(position.table) else {
-            return;
-        };
-        let columns = table.column_count().max(1);
-        let current = position.row.saturating_mul(columns) + position.column;
-        let last = table.row_count().saturating_mul(columns).saturating_sub(1);
-        let target = (current as isize + delta).clamp(0, last as isize) as usize;
-        let row = target / columns;
-        let column = target % columns;
-        let Some(cell) = table.cell(row, column) else {
-            return;
-        };
-        self.cell = Some(CellPosition {
-            table: position.table,
-            row,
-            column,
-        });
-        let start = cell.source.start;
-        self.active_block = self.document.block_of_offset(start);
-        self.document.break_undo_group();
-        self.editor.move_to(start);
-        cx.notify();
-    }
-
-    fn list_prefix(&self, row: &Row) -> Option<String> {
-        let line = &self.document.source()[row.source.clone()];
-        let trimmed = line.trim_start();
-        let indent = &line[..line.len() - trimmed.len()];
-
-        let (marker, rest) = if let Some(rest) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-            .or_else(|| trimmed.strip_prefix("+ "))
-        {
-            (trimmed[..1].to_string(), rest)
-        } else {
-            let digits = trimmed
-                .chars()
-                .take_while(|character| character.is_ascii_digit())
-                .count();
-            if digits == 0 {
-                return None;
-            }
-            let after = &trimmed[digits..];
-            let mut characters = after.chars();
-            match (characters.next(), characters.next()) {
-                (Some('.'), Some(' ')) => {
-                    let number: u64 = trimmed[..digits].parse().unwrap_or(1);
-                    (format!("{}.", number + 1), &after[2..])
-                }
-                (Some(')'), Some(' ')) => {
-                    let number: u64 = trimmed[..digits].parse().unwrap_or(1);
-                    (format!("{})", number + 1), &after[2..])
-                }
-                _ => return None,
-            }
-        };
-
-        let task =
-            if rest.starts_with("[ ] ") || rest.starts_with("[x] ") || rest.starts_with("[X] ") {
-                "[ ] "
-            } else {
-                ""
-            };
-        Some(format!("{indent}{marker} {task}"))
-    }
-
-    fn enter(&mut self, cx: &mut Context<Self>) {
-        if self.read_only.is_some() {
-            return;
+        // An edit renumbers blocks, but moving the caret does not.
+        if !self.typed && self.breaks_block != self.active_block {
+            self.breaks.clear();
         }
-        if self.cell.is_some() {
-            self.navigate_cell(1, cx);
-            return;
-        }
+        self.breaks_block = self.active_block;
 
         let line = self.document.line_of(self.editor.caret);
-        if let Some(row) = self.document.rows().get(line)
-            && row.kind == RowKind::ListItem
-            && let Some(prefix) = self.list_prefix(row)
-        {
-            let text = format!("\n{prefix}");
-            let caret = self.apply_edit(self.editor.selection(), &text, EditKind::Typing);
-            self.after_edit(caret, cx);
-            return;
+        let row = &self.document.rows()[line].source;
+        let around = [row.start.checked_sub(1), Some(row.end)];
+        let around = around.into_iter().flatten();
+        let around = around.filter(|at| *at < self.document.text().len());
+        if std::mem::take(&mut self.breaks_moved) {
+            self.breaks.extend(around.clone());
         }
-
-        self.insert_text("\n", cx);
-    }
-
-    fn indent(&mut self, outdent: bool, cx: &mut Context<Self>) {
-        if self.read_only.is_some() {
-            return;
+        let mut breaks = self.breaks.clone();
+        if self.document.is_blank_line(line) {
+            breaks.extend(around);
         }
-        if self.cell.is_some() {
-            self.navigate_cell(if outdent { -1 } else { 1 }, cx);
-            return;
-        }
-
-        let line = self.document.line_of(self.editor.caret);
-        let Some(row) = self.document.rows().get(line) else {
-            return;
+        self.shown = Shown {
+            page,
+            caret,
+            focus: self.editor.selection(),
+            breaks,
         };
-        let start = row.source.start;
-
-        if outdent {
-            let mut remove = 0;
-            let source = self.document.source();
-            while remove < 2
-                && source
-                    .as_bytes()
-                    .get(start + remove)
-                    .is_some_and(|byte| *byte == b' ')
-            {
-                remove += 1;
-            }
-            if remove > 0 {
-                let caret = self.apply_edit(start..start + remove, "", EditKind::Other);
-                self.after_edit(caret, cx);
-            }
-            return;
-        }
-
-        let caret = self.apply_edit(start..start, "  ", EditKind::Typing);
-        self.after_edit(caret, cx);
-    }
-
-    fn wrap_selection(&mut self, marker: &str, cx: &mut Context<Self>) {
-        if self.read_only.is_some() {
-            return;
-        }
-        let selection = self.editor.selection();
-        if selection.is_empty() {
-            let caret = self.apply_edit(
-                selection.clone(),
-                &format!("{marker}{marker}"),
-                EditKind::Typing,
-            );
-            self.editor.marked = None;
-            self.editor.move_to(caret - marker.len());
-            self.refresh_active();
-            cx.notify();
-            return;
-        }
-
-        let text = self.document.source()[selection.clone()].to_string();
-        let replacement = format!("{marker}{text}{marker}");
-        let caret = self.apply_edit(selection.clone(), &replacement, EditKind::Typing);
-        self.editor.marked = None;
-        self.editor.move_to(selection.start + marker.len());
-        self.editor.anchor = caret.saturating_sub(marker.len());
-        self.refresh_active();
-        cx.notify();
-    }
-
-    pub(crate) fn toggle_task(&mut self, row: usize, cx: &mut Context<Self>) {
-        if self.read_only.is_some() {
-            return;
-        }
-        let Some(row) = self.document.rows().get(row) else {
-            return;
-        };
-        let source = self.document.source()[row.source.clone()].to_string();
-        let Some(at) = source.find('[') else {
-            return;
-        };
-        let Some(state) = source[at..].chars().nth(1) else {
-            return;
-        };
-        let replacement = match state {
-            ' ' => "[x]",
-            'x' | 'X' => "[ ]",
-            _ => return,
-        };
-        let start = row.source.start + at;
-        self.document.break_undo_group();
-        let caret = self.apply_edit(start..start + 3, replacement, EditKind::Other);
-        self.editor.marked = None;
-        self.editor.move_to(caret.min(self.document.text().len()));
-        self.refresh_active();
-        cx.notify();
-    }
-
-    pub(crate) fn table_add_row(&mut self, table: usize, cx: &mut Context<Self>) {
-        let at = self.cell.map(|cell| cell.row).unwrap_or(0);
-        if self.document.add_table_row(table, at).is_some() {
-            self.after_table_edit(table, cx);
-        }
-    }
-
-    pub(crate) fn table_remove_row(&mut self, table: usize, cx: &mut Context<Self>) {
-        let Some(row) = self.cell.map(|cell| cell.row) else {
-            return;
-        };
-        if row == 0 {
-            return;
-        }
-        if self.document.remove_table_row(table, row - 1).is_some() {
-            self.after_table_edit(table, cx);
-        }
-    }
-
-    pub(crate) fn table_add_column(&mut self, table: usize, cx: &mut Context<Self>) {
-        let at = self.cell.map(|cell| cell.column + 1).unwrap_or(0);
-        if self.document.add_table_column(table, at).is_some() {
-            self.after_table_edit(table, cx);
-        }
-    }
-
-    pub(crate) fn table_remove_column(&mut self, table: usize, cx: &mut Context<Self>) {
-        let Some(column) = self.cell.map(|cell| cell.column) else {
-            return;
-        };
-        if self.document.remove_table_column(table, column).is_some() {
-            self.after_table_edit(table, cx);
-        }
-    }
-
-    pub(crate) fn table_align(
-        &mut self,
-        table: usize,
-        alignment: Alignment,
-        cx: &mut Context<Self>,
-    ) {
-        let column = self.cell.map(|cell| cell.column).unwrap_or(0);
-        if self
-            .document
-            .set_table_alignment(table, column, alignment)
-            .is_some()
-        {
-            self.after_table_edit(table, cx);
-        }
-    }
-
-    fn after_table_edit(&mut self, table: usize, cx: &mut Context<Self>) {
-        if let Some(position) = self.cell
-            && let Some(block) = self.document.tables().get(table)
-        {
-            let row = position.row.min(block.row_count().saturating_sub(1));
-            let column = position.column.min(block.column_count().saturating_sub(1));
-            if let Some(cell) = block.cell(row, column) {
-                self.cell = Some(CellPosition { table, row, column });
-                self.editor.marked = None;
-                self.editor.move_to(cell.source.start);
-            }
-        }
-        self.refresh_active();
-        cx.notify();
     }
 }
 
@@ -886,16 +386,10 @@ impl EntityInputHandler for MarkdownView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only.is_some() {
-            return;
-        }
         let range = range_utf16
             .as_ref()
-            .map(|range| editor::range_from_utf16(self.document.source(), range))
-            .or_else(|| self.editor.marked.clone())
-            .unwrap_or_else(|| self.editor.selection());
-        let caret = self.apply_edit(range, text, EditKind::Typing);
-        self.after_edit(caret, cx);
+            .map(|range| editor::range_from_utf16(self.document.source(), range));
+        self.type_text(range, text, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -915,19 +409,16 @@ impl EntityInputHandler for MarkdownView {
             .or_else(|| self.editor.marked.clone())
             .unwrap_or_else(|| self.editor.selection());
         let start = range.start;
-        let caret = self.apply_edit(range, new_text, EditKind::Typing);
-        if new_text.is_empty() {
-            self.editor.marked = None;
-        } else {
+        self.replace(range, new_text, EditKind::Typing, cx);
+        if !new_text.is_empty() {
             self.editor.marked = Some(start..start + new_text.len());
         }
-        self.editor.move_to(caret);
         if let Some(selected) = new_selected_range {
             let selected = editor::range_from_utf16(new_text, &selected);
-            self.editor.select_to(start + selected.end);
+            self.editor.move_to(start + selected.end);
+            self.editor.anchor = start + selected.start;
+            self.settle();
         }
-        self.refresh_active();
-        cx.notify();
     }
 
     fn bounds_for_range(
@@ -938,51 +429,8 @@ impl EntityInputHandler for MarkdownView {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<gpui::Pixels>> {
         let offset = editor::offset_from_utf16(self.document.source(), range_utf16.start);
-        let row = self.document.line_of(offset);
-
-        if let Some(record) = self.row_layouts.get(&row) {
-            let display = row_display_offset(self, row, offset);
-            if let Some(position) = record.line.position_for_index(display, record.line_height) {
-                return Some(Bounds::new(
-                    point(
-                        record.bounds.left() + position.x,
-                        record.bounds.top() + position.y,
-                    ),
-                    size(px(2.0), record.line_height),
-                ));
-            }
-        }
-
-        for (key, record) in &self.cell_layouts {
-            let TextKey::Cell { table, row, column } = *key else {
-                continue;
-            };
-            let Some(cell) = self
-                .document
-                .tables()
-                .get(table)
-                .and_then(|table| table.cell(row, column))
-            else {
-                continue;
-            };
-            if offset < cell.source.start || offset > cell.source.end {
-                continue;
-            }
-            if let Some(position) = record
-                .line
-                .position_for_index(offset - cell.source.start, record.line_height)
-            {
-                return Some(Bounds::new(
-                    point(
-                        record.bounds.left() + position.x,
-                        record.bounds.top() + position.y,
-                    ),
-                    size(px(2.0), record.line_height),
-                ));
-            }
-        }
-
-        Some(Bounds::new(element_bounds.origin, size(px(2.0), px(20.0))))
+        let nowhere = Bounds::new(element_bounds.origin, size(px(2.0), px(20.0)));
+        Some(self.caret_bounds(offset).unwrap_or(nowhere))
     }
 
     fn character_index_for_point(
@@ -1064,7 +512,7 @@ impl MarkdownView {
         .into_any_element()
     }
 
-    fn status_strip(&self) -> Div {
+    fn status_strip(&self, cx: &Context<Self>) -> Div {
         let line = self.document.line_of(self.editor.caret) + 1;
         let column = self.document.text().column_of(self.editor.caret) + 1;
         let dirty = self.document.is_dirty();
@@ -1094,6 +542,7 @@ impl MarkdownView {
                     .text_color(theme::text_muted())
                     .child(SharedString::from(format!("{lines} line{}", plural(lines)))),
             )
+            .children(table_controls(self, cx))
             .child(div().flex_1());
 
         if let Some(error) = self.save_error.clone() {
@@ -1127,7 +576,6 @@ impl MarkdownView {
 impl Render for MarkdownView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.row_layouts.clear();
-        self.cell_layouts.clear();
         self.flows.clear();
 
         let focused = self.focus_handle.is_focused(window);
@@ -1142,48 +590,17 @@ impl Render for MarkdownView {
             .size_full()
             .bg(theme::background())
             .text_color(theme::text())
-            .key_context("TextEditor")
+            .key_context("TextEditor MarkdownEditor")
             .track_focus(&self.focus_handle)
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up));
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up));
 
         if !read_only {
-            root = root
-                .on_action(cx.listener(Self::act_left))
-                .on_action(cx.listener(Self::act_right))
-                .on_action(cx.listener(Self::act_up))
-                .on_action(cx.listener(Self::act_down))
-                .on_action(cx.listener(Self::act_home))
-                .on_action(cx.listener(Self::act_end))
-                .on_action(cx.listener(Self::act_document_start))
-                .on_action(cx.listener(Self::act_document_end))
-                .on_action(cx.listener(Self::act_word_left))
-                .on_action(cx.listener(Self::act_word_right))
-                .on_action(cx.listener(Self::act_select_left))
-                .on_action(cx.listener(Self::act_select_right))
-                .on_action(cx.listener(Self::act_select_up))
-                .on_action(cx.listener(Self::act_select_down))
-                .on_action(cx.listener(Self::act_select_home))
-                .on_action(cx.listener(Self::act_select_end))
-                .on_action(cx.listener(Self::act_select_word_left))
-                .on_action(cx.listener(Self::act_select_word_right))
-                .on_action(cx.listener(Self::act_select_all))
-                .on_action(cx.listener(Self::act_backspace))
-                .on_action(cx.listener(Self::act_delete))
-                .on_action(cx.listener(Self::act_enter))
-                .on_action(cx.listener(Self::act_tab))
-                .on_action(cx.listener(Self::act_outdent))
-                .on_action(cx.listener(Self::act_copy))
-                .on_action(cx.listener(Self::act_cut))
-                .on_action(cx.listener(Self::act_paste))
-                .on_action(cx.listener(Self::act_undo))
-                .on_action(cx.listener(Self::act_redo))
-                .on_action(cx.listener(Self::act_toggle_bold))
-                .on_action(cx.listener(Self::act_toggle_italic))
-                .child(InputBridgeElement {
-                    view: entity.clone(),
-                    focus_handle: self.focus_handle.clone(),
-                });
+            root = navigation_actions(root, cx);
+            root = editing_actions(root, cx);
+            root = table_actions(root, cx);
+            root = root.child(InputBridgeElement::new(entity, self.focus_handle.clone()));
         }
 
         let body = if read_only {
@@ -1196,12 +613,13 @@ impl Render for MarkdownView {
                 .min_h(px(0.0))
                 .overflow_scroll()
                 .track_scroll(&self.scroll)
+                .cursor_text()
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::on_page_mouse_down))
                 .child(self.editor_body(focused, window, cx))
                 .into_any_element()
         };
 
-        root.child(body).child(self.status_strip())
+        root.child(body).child(self.status_strip(cx))
     }
 }
 
@@ -1212,313 +630,155 @@ impl MarkdownView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only.is_some() || !self.editor.dragging || !event.dragging() {
+        if !self.editor.dragging {
             return;
         }
-        let offset = self.offset_for_position(event.position);
-        self.editor.select_to(offset);
-        self.refresh_active();
-        cx.notify();
+        if event.dragging() {
+            self.drag_to(event.position, cx);
+        } else {
+            // The button came up somewhere that did not tell us.
+            self.release(cx);
+        }
     }
 
-    fn on_mouse_up(
-        &mut self,
-        _event: &MouseUpEvent,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
-        self.editor.dragging = false;
+    fn on_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.release(cx);
     }
 }
 
-macro_rules! navigation {
-    ($name:ident, $action:ty, $helper:path, $extend:expr) => {
-        fn $name(&mut self, _: &$action, _: &mut Window, cx: &mut Context<Self>) {
-            if self.read_only.is_some() {
-                return;
-            }
-            self.document.break_undo_group();
-            $helper(&self.document, &mut self.editor, $extend);
-            self.refresh_active();
-            cx.notify();
-        }
-    };
+type Root = gpui::Stateful<Div>;
+
+/// Listen for an action by calling the view with `cx`.
+fn on<A: gpui::Action>(
+    root: Root,
+    cx: &Context<MarkdownView>,
+    run: impl Fn(&mut MarkdownView, &mut Context<MarkdownView>) + 'static,
+) -> Root {
+    root.on_action(cx.listener(move |view, _: &A, _window, cx| run(view, cx)))
 }
 
-impl MarkdownView {
-    navigation!(act_left, Left, editor::left, false);
-    navigation!(act_right, Right, editor::right, false);
-    navigation!(act_word_left, WordLeft, editor::word_left, false);
-    navigation!(act_word_right, WordRight, editor::word_right, false);
-    navigation!(act_home, Home, editor::home, false);
-    navigation!(act_end, End, editor::end, false);
-    navigation!(act_select_left, SelectLeft, editor::left, true);
-    navigation!(act_select_right, SelectRight, editor::right, true);
-    navigation!(
-        act_select_word_left,
-        SelectWordLeft,
-        editor::word_left,
-        true
-    );
-    navigation!(
-        act_select_word_right,
-        SelectWordRight,
-        editor::word_right,
-        true
-    );
-    navigation!(act_select_home, SelectHome, editor::home, true);
-    navigation!(act_select_end, SelectEnd, editor::end, true);
+fn navigation_actions(root: Root, cx: &Context<MarkdownView>) -> Root {
+    let root = on::<Left>(root, cx, |view, cx| view.horizontal(false, false, cx));
+    let root = on::<Right>(root, cx, |view, cx| view.horizontal(true, false, cx));
+    let root = on::<SelectLeft>(root, cx, |view, cx| view.horizontal(false, true, cx));
+    let root = on::<SelectRight>(root, cx, |view, cx| view.horizontal(true, true, cx));
+    let root = on::<Up>(root, cx, |view, cx| view.vertical(false, false, cx));
+    let root = on::<Down>(root, cx, |view, cx| view.vertical(true, false, cx));
+    let root = on::<SelectUp>(root, cx, |view, cx| view.vertical(false, true, cx));
+    let root = on::<SelectDown>(root, cx, |view, cx| view.vertical(true, true, cx));
+    let root = on::<Home>(root, cx, |view, cx| view.line_edge(false, false, cx));
+    let root = on::<End>(root, cx, |view, cx| view.line_edge(true, false, cx));
+    let root = on::<SelectHome>(root, cx, |view, cx| view.line_edge(false, true, cx));
+    let root = on::<SelectEnd>(root, cx, |view, cx| view.line_edge(true, true, cx));
 
-    fn act_document_start(&mut self, _: &DocumentStart, _: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only.is_some() {
-            return;
-        }
-        self.document.break_undo_group();
-        editor::document_start(&mut self.editor, false);
-        self.refresh_active();
-        cx.notify();
-    }
+    let root = on::<WordLeft>(root, cx, |view, cx| {
+        view.go(view.document.word_left(view.editor.caret), false, cx)
+    });
+    let root = on::<WordRight>(root, cx, |view, cx| {
+        view.go(view.document.word_right(view.editor.caret), false, cx)
+    });
+    let root = on::<SelectWordLeft>(root, cx, |view, cx| {
+        view.go(view.document.word_left(view.editor.caret), true, cx)
+    });
+    let root = on::<SelectWordRight>(root, cx, |view, cx| {
+        view.go(view.document.word_right(view.editor.caret), true, cx)
+    });
 
-    fn act_document_end(&mut self, _: &DocumentEnd, _: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only.is_some() {
-            return;
-        }
-        self.document.break_undo_group();
-        editor::document_end(&self.document, &mut self.editor, false);
-        self.refresh_active();
-        cx.notify();
-    }
-
-    fn act_up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
-        self.vertical(-1, false, cx);
-    }
-
-    fn act_down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
-        self.vertical(1, false, cx);
-    }
-
-    fn act_select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
-        self.vertical(-1, true, cx);
-    }
-
-    fn act_select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
-        self.vertical(1, true, cx);
-    }
-
-    fn act_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only.is_some() {
-            return;
-        }
-        self.document.break_undo_group();
-        editor::select_all(&self.document, &mut self.editor);
-        self.refresh_active();
-        cx.notify();
-    }
-
-    fn act_backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only.is_some() {
-            return;
-        }
-        if let Some((_, cell)) = self.current_cell() {
-            let selection = self.editor.selection();
-            let start = selection.start.clamp(cell.start, cell.end);
-            let end = selection.end.clamp(cell.start, cell.end);
-            if end > start {
-                let caret = self.apply_edit(start..end, "", EditKind::Backspace);
-                self.after_edit(caret, cx);
-                return;
-            }
-            let previous = editor::grapheme_before(self.document.source(), self.editor.caret);
-            if previous >= cell.start && previous < self.editor.caret {
-                let caret = self.apply_edit(previous..self.editor.caret, "", EditKind::Backspace);
-                self.after_edit(caret, cx);
-            }
-            return;
-        }
-        self.document.break_undo_group();
-        editor::backspace(&mut self.document, &mut self.editor);
-        self.refresh_active();
-        cx.notify();
-    }
-
-    fn act_delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only.is_some() {
-            return;
-        }
-        if let Some((_, cell)) = self.current_cell() {
-            let selection = self.editor.selection();
-            let start = selection.start.clamp(cell.start, cell.end);
-            let end = selection.end.clamp(cell.start, cell.end);
-            if end > start {
-                let caret = self.apply_edit(start..end, "", EditKind::Delete);
-                self.after_edit(caret, cx);
-                return;
-            }
-            let next = editor::grapheme_after(self.document.source(), self.editor.caret);
-            if next <= cell.end && next > self.editor.caret {
-                let caret = self.apply_edit(self.editor.caret..next, "", EditKind::Delete);
-                self.after_edit(caret, cx);
-            }
-            return;
-        }
-        self.document.break_undo_group();
-        editor::delete(&mut self.document, &mut self.editor);
-        self.refresh_active();
-        cx.notify();
-    }
-
-    fn act_enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
-        self.enter(cx);
-    }
-
-    fn act_tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
-        self.indent(false, cx);
-    }
-
-    fn act_outdent(&mut self, _: &Outdent, _: &mut Window, cx: &mut Context<Self>) {
-        self.indent(true, cx);
-    }
-
-    fn act_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.has_selection() {
-            let text = self
-                .document
-                .text()
-                .slice(self.editor.selection())
-                .to_string();
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-        }
-    }
-
-    fn act_cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only.is_some() || !self.editor.has_selection() {
-            return;
-        }
-        let text = self
-            .document
-            .text()
-            .slice(self.editor.selection())
-            .to_string();
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        let caret = self.apply_edit(self.editor.selection(), "", EditKind::Other);
-        self.after_edit(caret, cx);
-    }
-
-    fn act_paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only.is_some() {
-            return;
-        }
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let caret = self.apply_edit(self.editor.selection(), &text, EditKind::Typing);
-            self.after_edit(caret, cx);
-        }
-    }
-
-    fn act_undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only.is_some() {
-            return;
-        }
-        if let Some(UndoOutcome { caret, .. }) = self.document.undo() {
-            self.editor.marked = None;
-            self.editor.move_to(caret.min(self.document.text().len()));
-            self.refresh_active();
-            cx.notify();
-        }
-    }
-
-    fn act_redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only.is_some() {
-            return;
-        }
-        if let Some(UndoOutcome { caret, .. }) = self.document.redo() {
-            self.editor.marked = None;
-            self.editor.move_to(caret.min(self.document.text().len()));
-            self.refresh_active();
-            cx.notify();
-        }
-    }
-
-    fn act_toggle_bold(&mut self, _: &ToggleBold, _: &mut Window, cx: &mut Context<Self>) {
-        self.wrap_selection("**", cx);
-    }
-
-    fn act_toggle_italic(&mut self, _: &ToggleItalic, _: &mut Window, cx: &mut Context<Self>) {
-        self.wrap_selection("*", cx);
-    }
+    let root = on::<DocumentStart>(root, cx, |view, cx| view.go(0, false, cx));
+    let root = on::<SelectDocumentStart>(root, cx, |view, cx| view.go(0, true, cx));
+    let root = on::<DocumentEnd>(root, cx, |view, cx| {
+        view.go(view.document.text_end(), false, cx)
+    });
+    let root = on::<SelectDocumentEnd>(root, cx, |view, cx| {
+        view.go(view.document.text_end(), true, cx)
+    });
+    on::<SelectAll>(root, cx, |view, cx| {
+        editor::select_all(&view.document, &mut view.editor);
+        view.moved(cx);
+        // Selecting everything is no reason to go to the end of it.
+        view.follow_caret = false;
+    })
 }
 
-/// Paint the platform input handler while the view is on screen.
-struct InputBridgeElement {
-    view: Entity<MarkdownView>,
-    focus_handle: FocusHandle,
+fn editing_actions(root: Root, cx: &Context<MarkdownView>) -> Root {
+    let root = on::<Backspace>(root, cx, |view, cx| {
+        view.erase(false, Extent::Character, cx)
+    });
+    let root = on::<Delete>(root, cx, |view, cx| view.erase(true, Extent::Character, cx));
+    let root = on::<DeleteWordLeft>(root, cx, |view, cx| view.erase(false, Extent::Word, cx));
+    let root = on::<DeleteWordRight>(root, cx, |view, cx| view.erase(true, Extent::Word, cx));
+    let root = on::<DeleteLineLeft>(root, cx, |view, cx| view.erase(false, Extent::Line, cx));
+    let root = on::<DeleteLineRight>(root, cx, |view, cx| view.erase(true, Extent::Line, cx));
+    let root = on::<Enter>(root, cx, MarkdownView::enter);
+    let root = on::<LineBreak>(root, cx, MarkdownView::line_break);
+    let root = on::<Tab>(root, cx, |view, cx| view.indent(false, cx));
+    let root = on::<Outdent>(root, cx, |view, cx| view.indent(true, cx));
+    let root = on::<ShiftRight>(root, cx, |view, cx| view.indent(false, cx));
+    let root = on::<ShiftLeft>(root, cx, |view, cx| view.indent(true, cx));
+    let root = on::<MoveLineUp>(root, cx, |view, cx| view.move_lines(false, cx));
+    let root = on::<MoveLineDown>(root, cx, |view, cx| view.move_lines(true, cx));
+
+    let root = on::<Copy>(root, cx, |view, cx| view.copy(cx));
+    let root = on::<Cut>(root, cx, MarkdownView::cut);
+    let root = on::<Paste>(root, cx, MarkdownView::paste);
+    let root = on::<Undo>(root, cx, |view, cx| view.step_history(false, cx));
+    let root = on::<Redo>(root, cx, |view, cx| view.step_history(true, cx));
+
+    let root = on::<ToggleBold>(root, cx, |view, cx| {
+        view.format_words(InlineFormat::Bold, cx)
+    });
+    let root = on::<ToggleItalic>(root, cx, |view, cx| {
+        view.format_words(InlineFormat::Italic, cx)
+    });
+    let root = on::<ToggleUnderline>(root, cx, |view, cx| {
+        view.format_words(InlineFormat::Underline, cx)
+    });
+    let root = on::<ToggleStrikethrough>(root, cx, |view, cx| {
+        view.format_words(InlineFormat::Strikethrough, cx)
+    });
+    let root = on::<ToggleCode>(root, cx, |view, cx| {
+        view.format_words(InlineFormat::Code, cx)
+    });
+
+    let root = on::<ToggleBulletList>(root, cx, |view, cx| {
+        view.format_lines(LineFormat::Bullet, cx)
+    });
+    let root = on::<ToggleOrderedList>(root, cx, |view, cx| {
+        view.format_lines(LineFormat::Ordered, cx)
+    });
+    let root = on::<ToggleTask>(root, cx, |view, cx| view.format_lines(LineFormat::Task, cx));
+    let root = on::<ToggleQuote>(root, cx, |view, cx| {
+        view.format_lines(LineFormat::Quote, cx)
+    });
+    let root = on::<PlainText>(root, cx, |view, cx| view.format_lines(LineFormat::Text, cx));
+    let root = root.on_action(cx.listener(|view, heading: &ToggleHeading, _window, cx| {
+        view.format_lines(LineFormat::Heading(heading.level), cx)
+    }));
+    let root = on::<InsertLink>(root, cx, MarkdownView::insert_link);
+    let root = on::<InsertRule>(root, cx, MarkdownView::insert_rule);
+    let root = on::<InsertTable>(root, cx, MarkdownView::insert_table);
+    on::<TickTask>(root, cx, |view, cx| {
+        let lines = view.document.selected_lines(&view.editor.selection());
+        view.toggle_tasks(lines, cx)
+    })
 }
 
-impl IntoElement for InputBridgeElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
-impl Element for InputBridgeElement {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut style = Style::default();
-        style.size.width = relative(1.0).into();
-        style.size.height = px(0.0).into();
-        (window.request_layout(style, [], cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<gpui::Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
-        _cx: &mut App,
-    ) -> Self::PrepaintState {
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<gpui::Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        _prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        TextInputBridge::paint(self.view.clone(), &self.focus_handle, bounds, window, cx);
-    }
+fn table_actions(root: Root, cx: &Context<MarkdownView>) -> Root {
+    let root = on::<AddRowAbove>(root, cx, |view, cx| view.table_add_row(false, cx));
+    let root = on::<AddRowBelow>(root, cx, |view, cx| view.table_add_row(true, cx));
+    let root = on::<AddColumnBefore>(root, cx, |view, cx| view.table_add_column(false, cx));
+    let root = on::<AddColumnAfter>(root, cx, |view, cx| view.table_add_column(true, cx));
+    let root = on::<RemoveRow>(root, cx, MarkdownView::table_remove_row);
+    on::<RemoveColumn>(root, cx, MarkdownView::table_remove_column)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::markdown_row::row_visual;
-    use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
+    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, point};
     use std::path::Path;
 
-    fn view<'a>(
+    pub(super) fn view<'a>(
         cx: &'a mut TestAppContext,
         source: &str,
     ) -> (Entity<MarkdownView>, &'a mut VisualTestContext) {
@@ -1532,27 +792,27 @@ mod tests {
         (view, cx)
     }
 
-    fn draw(cx: &mut VisualTestContext) {
+    pub(super) fn draw(cx: &mut VisualTestContext) {
         cx.update(|window, cx| {
             window.draw(cx).clear();
         });
     }
 
-    fn text(cx: &mut VisualTestContext, view: &Entity<MarkdownView>) -> String {
+    pub(super) fn text(cx: &mut VisualTestContext, view: &Entity<MarkdownView>) -> String {
         cx.update(|_window, app| view.read(app).document().source().to_string())
     }
 
-    fn put_caret(cx: &mut VisualTestContext, view: &Entity<MarkdownView>, offset: usize) {
+    pub(super) fn put_caret(
+        cx: &mut VisualTestContext,
+        view: &Entity<MarkdownView>,
+        offset: usize,
+    ) {
         cx.update(|_window, app| {
-            view.update(app, |view, _cx| {
-                view.editor.move_to(offset);
-                view.active_block = view.document.block_of_offset(offset);
-                view.cell = view.document.cell_at_offset(offset);
-            })
+            view.update(app, |view, cx| view.go(offset, false, cx));
         });
     }
 
-    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    pub(super) fn click(cx: &mut VisualTestContext, selector: &'static str) {
         let bounds = cx.debug_bounds(selector).expect("the element is drawn");
         let position = bounds.center();
         cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
@@ -1601,31 +861,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn markers_are_hidden_until_their_block_is_active(cx: &mut TestAppContext) {
-        let (view, cx) = view(cx, "A **bold** word\n\nSecond\n");
-        draw(cx);
-
-        let inactive = cx.update(|_window, app| {
-            let view = view.read(app);
-            row_visual(view, 0, false).text.to_string()
-        });
-        assert_eq!(inactive, "A bold word");
-
-        click(cx, "md-row-0");
-        draw(cx);
-
-        assert_eq!(
-            cx.update(|_window, app| view.read(app).active_block()),
-            Some(BlockId(0))
-        );
-        let active = cx.update(|_window, app| {
-            let view = view.read(app);
-            row_visual(view, 0, false).text.to_string()
-        });
-        assert_eq!(active, "A **bold** word");
-    }
-
-    #[gpui::test]
     fn a_click_places_the_caret_in_the_clicked_text(cx: &mut TestAppContext) {
         let (view, cx) = view(cx, "abcdef\n");
         draw(cx);
@@ -1643,7 +878,10 @@ mod tests {
     }
 
     /// Every flow the last frame painted, top to bottom.
-    fn painted(cx: &mut VisualTestContext, view: &Entity<MarkdownView>) -> Vec<FlowRecord> {
+    pub(super) fn painted(
+        cx: &mut VisualTestContext,
+        view: &Entity<MarkdownView>,
+    ) -> Vec<FlowRecord> {
         cx.update(|_window, app| {
             let mut flows = view.read(app).flows.clone();
             flows.sort_by_key(|record| i64::from(f32::from(record.bounds.top()) as i32));
@@ -1767,8 +1005,8 @@ mod tests {
         assert!(text(cx, &view).starts_with("Topmost\n"));
         assert_eq!(
             painted(cx, &view).len(),
-            2,
-            "the summary and its text, with the line being typed drawn as source"
+            3,
+            "the summary, its text, and the line being typed"
         );
     }
 
@@ -1825,25 +1063,6 @@ mod tests {
         let first = painted(cx, &view)[0].bounds;
         let above = point(first.left() + px(1.0), first.top() - px(10.0));
         assert_eq!(click_at(cx, above), 0, "the start of the first line");
-    }
-
-    #[gpui::test]
-    fn the_active_block_is_drawn_as_source_and_the_others_are_not(cx: &mut TestAppContext) {
-        let (view, cx) = view(cx, "First **one**\n\nSecond **two**\n");
-        draw(cx);
-        assert_eq!(painted(cx, &view).len(), 2);
-
-        click(cx, "md-row-2");
-        draw(cx);
-
-        let (flows, rows) = cx.update(|_window, app| {
-            let view = view.read(app);
-            let mut rows: Vec<usize> = view.row_layouts.keys().copied().collect();
-            rows.sort();
-            (view.flows.len(), rows)
-        });
-        assert_eq!(flows, 1, "the first paragraph is still rendered");
-        assert_eq!(rows, [2], "the second shows its source line");
     }
 
     #[gpui::test]
@@ -2081,7 +1300,7 @@ mod tests {
         assert!(!cx.update(|_window, app| view.read(app).is_dirty()));
         assert_eq!(
             std::fs::read_to_string(&path).expect("the file reads back"),
-            "X# Title\n"
+            "# XTitle\n"
         );
 
         std::fs::remove_dir_all(&directory).expect("the temporary directory is removed");

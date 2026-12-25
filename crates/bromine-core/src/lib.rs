@@ -24,6 +24,7 @@ mod markdown;
 mod table;
 mod text;
 mod view;
+mod words;
 
 pub use block::{Pasted, clear_block, copy_block, fill_down, fill_right, parse_block, paste_block};
 pub use csv::{CsvDocument, load_csv, parse_csv};
@@ -34,13 +35,15 @@ pub use json::{JsonDocument, load_json, parse_json};
 pub use location::Location;
 pub use markdown::{
     AlertKind, Alignment, Block, BlockId, BlockKind, CellEdit, CellPosition, CodeBlock, CodeLine,
-    Flow, ImageInfo, ImageLocation, ImagePlace, Inline, InlineImage, InlineStyle, InlineText,
-    Length, ListItem, ListMarker, MarkdownDocument, Marker, Node, NodeKind, RenderCell, RenderRow,
-    RenderTable, Row, RowKind, Run, RunStyle, Script, TableBlock, TableCell, Token, load_markdown,
+    Flow, ImageInfo, ImageLocation, ImagePlace, Inline, InlineFormat, InlineImage, InlineSpan,
+    InlineStyle, InlineText, Length, LineFormat, LineMarker, LinePrefix, ListItem, ListMarker,
+    MarkdownDocument, Marker, Node, NodeKind, RenderCell, RenderRow, RenderTable, Row, RowKind,
+    Run, RunStyle, Script, SourceEdit, TableBlock, TableCell, Token, is_address, load_markdown,
 };
 pub use table::{ColumnInsertion, ColumnRemoval, Repairs, Table};
 pub use text::{EditKind, LineEnding, TextDocument, UndoOutcome};
 pub use view::{Direction, RowView, SortKey, compare_values};
+pub use words::{word_after, word_at, word_before};
 
 /// Formats Bromine can open today.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,13 +1,14 @@
-//! Shaped text for Markdown rows and table cells.
+//! Shaped text for the rows that show their source.
 //!
 //! GPUI measures and shapes text itself, and that measured layout is also the
 //! only reliable way to turn a click back into a byte offset in proportional,
-//! wrapped prose. Each row (and each table cell) is therefore a custom element
-//! that shapes its text during layout, paints it, and records the result so the
-//! view can map a click to a source offset on the next event.
+//! wrapped prose. Each row is therefore a custom element that shapes its text
+//! during layout, paints it, and records the result so the view can map a click
+//! to a source offset on the next event.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 
 use bromine_core::{Row, RowKind, RunStyle};
@@ -19,17 +20,6 @@ use gpui::{
 
 use crate::markdown_view::MarkdownView;
 use crate::theme;
-
-/// Identifies the text a shaped element belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum TextKey {
-    Row(usize),
-    Cell {
-        table: usize,
-        row: usize,
-        column: usize,
-    },
-}
 
 /// The shaped layout and paint bounds of one piece of text.
 #[derive(Debug, Clone)]
@@ -226,81 +216,41 @@ pub(crate) struct RowVisual {
     pub caret: Option<usize>,
 }
 
-/// Build everything the shaped element needs for a row.
+/// Build everything the shaped element needs for a row, which is only drawn
+/// this way when its source is what is being edited.
 pub(crate) fn row_visual(view: &MarkdownView, row_index: usize, focused: bool) -> RowVisual {
     let row = &view.document.rows()[row_index];
-    let active = view.active_block == Some(row.block);
     let base = base_style(row);
-
-    let (text, source_runs) = if active {
-        (
-            view.document.source()[row.source.clone()].to_string(),
-            row.active_runs(view.document.source()),
-        )
-    } else {
-        (row.text.clone(), row.runs.clone())
+    let text = view.document.source()[row.source.clone()].to_string();
+    let within = |range: Range<usize>| {
+        let place = |offset: usize| offset.saturating_sub(row.source.start).min(text.len());
+        place(range.start)..place(range.end)
     };
 
     let selection = view.editor.selection();
-    let display_selection = if !selection.is_empty()
-        && selection.start <= row.source.end
-        && selection.end >= row.source.start
-    {
-        if active {
-            let start = (selection.start.saturating_sub(row.source.start)).min(text.len());
-            let end = (selection.end.saturating_sub(row.source.start)).min(text.len());
-            start..end
-        } else {
-            row.source_to_display(selection.start)..row.source_to_display(selection.end)
-        }
-    } else {
-        0..0
-    };
-    let display_selection =
-        display_selection.start.min(text.len())..display_selection.end.min(text.len());
-
-    let marked = view.editor.marked.as_ref().and_then(|range| {
-        if range.start > row.source.end || range.end < row.source.start {
-            return None;
-        }
-        Some(if active {
-            (range.start.saturating_sub(row.source.start)).min(text.len())
-                ..(range.end.saturating_sub(row.source.start)).min(text.len())
-        } else {
-            row.source_to_display(range.start)..row.source_to_display(range.end)
-        })
-    });
-    let marked = marked.map(|range| range.start.min(text.len())..range.end.min(text.len()));
-
-    let segments: Vec<(usize, RunStyle)> = source_runs
+    let marked = view.editor.marked.clone().map(within);
+    let segments: Vec<(usize, RunStyle)> = row
+        .active_runs(view.document.source())
         .iter()
         .map(|run| (run.text.len(), run.style.clone()))
         .collect();
-    let runs = build_runs(&segments, display_selection, marked, base);
+    let runs = build_runs(&segments, within(selection), marked, base);
 
-    let caret_on_this_row =
-        focused && view.editor.caret >= row.source.start && view.editor.caret <= row.source.end;
-    let caret = caret_on_this_row.then(|| {
-        if active {
-            (view.editor.caret.saturating_sub(row.source.start)).min(text.len())
-        } else {
-            row.source_to_display(view.editor.caret).min(text.len())
-        }
-    });
-
+    let caret = view.editor.caret;
+    let here = focused && row.source.start <= caret && caret <= row.source.end;
     RowVisual {
+        caret: here.then(|| caret - row.source.start),
         text: SharedString::from(text),
         runs,
         font_size: base.font_size,
         line_height: base.line_height(),
-        caret,
     }
 }
 
 /// A custom element that shapes, paints, and records one line of text.
 pub(crate) struct ShapedTextElement {
     view: gpui::Entity<MarkdownView>,
-    key: TextKey,
+    row: usize,
     text: SharedString,
     runs: Vec<TextRun>,
     font_size: Pixels,
@@ -315,7 +265,7 @@ impl ShapedTextElement {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         view: gpui::Entity<MarkdownView>,
-        key: TextKey,
+        row: usize,
         text: SharedString,
         runs: Vec<TextRun>,
         font_size: f32,
@@ -325,7 +275,7 @@ impl ShapedTextElement {
     ) -> Self {
         Self {
             view,
-            key,
+            row,
             text,
             runs,
             font_size: gpui::px(font_size),
@@ -446,14 +396,20 @@ impl Element for ShapedTextElement {
                 ),
                 size(gpui::px(2.0), self.line_height - gpui::px(4.0)),
             );
-            window.paint_quad(fill(caret_bounds, theme::accent()));
+            let selecting = self.view.update(cx, |view, cx| {
+                view.record_caret(caret_bounds, None, cx);
+                view.editor.has_selection()
+            });
+            if !selecting {
+                window.paint_quad(fill(caret_bounds, theme::accent()));
+            }
         }
 
-        let key = self.key;
+        let row = self.row;
         let line_height = self.line_height;
         self.view.update(cx, |view, _cx| {
-            view.record_text_layout(
-                key,
+            view.record_row(
+                row,
                 TextLayoutRecord {
                     line: line.clone(),
                     bounds,
@@ -466,25 +422,3 @@ impl Element for ShapedTextElement {
 
 /// The layouts recorded by the last frame.
 pub(crate) type RowLayouts = HashMap<usize, TextLayoutRecord>;
-pub(crate) type CellLayouts = HashMap<TextKey, TextLayoutRecord>;
-
-/// The display byte offset for a source offset in a row, and the reverse,
-/// choosing the active or inactive rendering.
-pub(crate) fn row_display_offset(view: &MarkdownView, row_index: usize, source: usize) -> usize {
-    let row = &view.document.rows()[row_index];
-    if view.active_block == Some(row.block) {
-        (source.saturating_sub(row.source.start)).min(row.source.end - row.source.start)
-    } else {
-        row.source_to_display(source)
-    }
-}
-
-/// The source offset for a display offset in a row.
-pub(crate) fn row_source_offset(view: &MarkdownView, row_index: usize, display: usize) -> usize {
-    let row = &view.document.rows()[row_index];
-    if view.active_block == Some(row.block) {
-        (row.source.start + display).min(row.source.end)
-    } else {
-        row.display_to_source(display)
-    }
-}

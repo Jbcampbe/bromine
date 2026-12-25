@@ -314,9 +314,7 @@ impl<'a> Builder<'a> {
                 if let (Some(cell), Some((_, cells))) =
                     (self.current_cell.take(), self.current_table_row.as_mut())
                 {
-                    cells.push(TableCell {
-                        source: trim_range(self.source, cell),
-                    });
+                    cells.push(table_cell(self.source, cell));
                 }
             }
             TagEnd::FootnoteDefinition | TagEnd::MetadataBlock(_) => {}
@@ -592,6 +590,7 @@ impl<'a> Builder<'a> {
             source,
             rows: 0..0,
             table: None,
+            html: self.html_block,
             alignment: Alignment::None,
         });
         id.0
@@ -617,6 +616,7 @@ impl<'a> Builder<'a> {
                 quote_depth: 0,
                 list_depth: 0,
                 list: None,
+                starts_item: false,
                 task: None,
                 image: None,
                 alignment: Alignment::None,
@@ -681,6 +681,7 @@ impl<'a> Builder<'a> {
                     source: row.source.clone(),
                     rows: line..line + 1,
                     table: None,
+                    html: false,
                     alignment: Alignment::None,
                 });
                 row.block = id;
@@ -719,6 +720,15 @@ impl<'a> Builder<'a> {
                 if overlaps_line(range, &row.source) {
                     row.quote_depth = row.quote_depth.max(*depth);
                 }
+            }
+        }
+
+        // A heading or a quote inside an item is the innermost block of its line,
+        // so the line would not otherwise know it has a bullet as well.
+        for (range, _) in &self.item_ranges {
+            let line = self.document.line_of(range.start);
+            if let Some(row) = rows.get_mut(line) {
+                row.starts_item = true;
             }
         }
 
@@ -876,6 +886,26 @@ fn content_range(source: &str, range: Range<usize>, text: &str) -> Range<usize> 
     match slice.find(text) {
         Some(offset) => range.start + offset..range.start + offset + text.len(),
         None => range,
+    }
+}
+
+/// A cell without any text starts where its text would, one space in, rather
+/// than against the pipe after it.
+fn table_cell(source: &str, cell: Range<usize>) -> TableCell {
+    let written = &source[cell.clone()];
+    let text = if written.trim().is_empty() {
+        let start = cell.start + usize::from(written.len() > 1);
+        start..start
+    } else {
+        trim_range(source, cell)
+    };
+    let blank = |byte: &u8| matches!(byte, b' ' | b'\t');
+    let bytes = source.as_bytes();
+    let before = bytes[..text.start].iter().rev().take_while(|b| blank(b));
+    let after = bytes[text.end..].iter().take_while(|b| blank(b));
+    TableCell {
+        room: text.start - before.count()..text.end + after.count(),
+        source: text,
     }
 }
 

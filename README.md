@@ -39,7 +39,7 @@ upload, no telemetry.
 
 - **One window for the awkward formats.** Comma- and tab-delimited text, quoted
   commas and embedded newlines, ragged rows, JSON with keys in the order they
-  were written, Markdown that reads like prose until you click it, and plain
+  were written, Markdown that stays formatted while you write it, and plain
   text with honest line numbers.
 - **Speed that holds up on big files.** Rows and JSON lines are virtualized. A
   200,000-row CSV is parsed once and only the visible rows are ever laid out.
@@ -154,19 +154,27 @@ complained about stays easy to reach, and the whole file stays visible.
 
 ## Markdown and text
 
-Markdown opens as prose with its punctuation hidden, except in the block the
-caret is in. Click a paragraph and its `**bold**` and `#` markers appear in
-place; click away and they disappear again. That is the Bear arrangement:
-quiet to read, literal to edit.
+Markdown is formatted as you write it. Type `# ` and the line is a heading, type
+`- ` and it is a bullet. The punctuation stays out of sight, except around the
+words the caret is in: put it in a **bold** word and the `**` on either side
+shows up, faint, until you move on. Nothing else on the page moves. If you know
+Bear, you know how this works.
 
 - **Lists continue themselves.** `Enter` after a list item starts the next one,
-  incrementing ordered numbers and carrying task checkboxes. `Tab` and
-  `Shift+Tab` indent and outdent; clicking a checkbox writes `[x]` back to the
-  source.
-- **Tables are grids, not pipes.** The delimiter row never appears. The active
-  table gets a toolbar for adding and removing rows and columns and for setting
-  each column's alignment. A cell edit is clamped to that cell, so typing can
-  never eat a pipe.
+  keeping the numbers in order and giving a task a new checkbox. `Enter` on an
+  empty item steps out of the list, and `Backspace` at the start of an item takes
+  its bullet away. `Tab` and `Shift+Tab` nest and unnest an item with everything
+  under it. Clicking a checkbox writes `[x]` back to the source.
+- **One `Enter` is a line break only while you type.** GitHub joins lines that
+  have no blank line between them, so they join here too when the caret leaves
+  the paragraph. Press `Enter` twice for a new paragraph, or `Shift+Enter` for a
+  line break that stays.
+- **Tables are grids, not pipes.** The delimiter row never appears. `Tab` goes to
+  the next cell and adds a row after the last one; `Enter` goes down the column
+  and leaves the table at the bottom. The status strip has buttons for rows,
+  columns, and alignment while you are in a table. A cell edit is clamped to that
+  cell, so typing can never eat a pipe.
+- **Paste an address over some words** and they become a link to it.
 - **It looks like GitHub.** Alerts, footnotes, `:emoji:`, autolinks, highlighted
   code, collapsible `<details>`, and the HTML that README files use for centred
   logos and tables of sponsors are laid out as they are on a repository page,
@@ -176,8 +184,27 @@ quiet to read, literal to edit.
   file. An image that cannot be loaded leaves its alt text in a bordered box.
 - **Not drawn yet:** Mermaid diagrams and math show their source, a video shows
   as a link, and clicking a link places the caret instead of opening it.
-- **`Cmd+B` and `Cmd+I`** wrap the selection, and a document over 2 MB or
-  20,000 rows opens read-only with the reason in the status strip.
+- **Very large files are read only.** Past 2 MB or 20,000 rows a document opens
+  that way, with the reason in the status strip.
+
+The shortcuts are Bear's. Each one that formats takes its format away again when
+pressed twice.
+
+| Keys | What they do |
+| --- | --- |
+| `Cmd+B` / `Cmd+I` / `Cmd+U` | Bold, italic, underline |
+| `Shift+Cmd+U` / `Option+Cmd+C` | Strikethrough, inline code |
+| `Cmd+K` | Make a link |
+| `Cmd+1` to `Cmd+6` | Heading of that level |
+| `Cmd+L` / `Shift+Cmd+L` | Bulleted list, numbered list |
+| `Cmd+T` / `Cmd+.` | Make a task, tick it |
+| `Shift+Cmd+T` | Quote |
+| `Option+Cmd+S` / `Option+Cmd+T` | Insert a line across the page, or a table |
+| `Option+Cmd+Up` / `Option+Cmd+Down` | Move the line, or the whole item, up or down |
+| `Option+Cmd+Left` / `Option+Cmd+Right` | Unnest or nest an item |
+| `Ctrl+Cmd+Down` / `Ctrl+Cmd+Up` | Add a table row below or above |
+| `Ctrl+Cmd+Right` / `Ctrl+Cmd+Left` | Add a table column after or before |
+| `Ctrl+Cmd+Backspace` / `Ctrl+Shift+Cmd+Backspace` | Remove the row, or the column |
 
 Plain text (`.txt`, `.text`, `.log`) is one monospace size with line numbers,
 tabs expanded to four spaces, and no wrapping. A long log line scrolls sideways

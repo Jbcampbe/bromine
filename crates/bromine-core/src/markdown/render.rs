@@ -22,6 +22,8 @@ pub struct Node {
     pub kind: NodeKind,
     /// The source this block came from, tags and markers included.
     pub source: Range<usize>,
+    /// The source lines it came from.
+    pub lines: Range<usize>,
     /// Whether the block is set apart from its neighbours by a margin. Loose
     /// text in a `<div>` and the content of a tight list item are not.
     pub margin: bool,
@@ -71,6 +73,27 @@ pub struct Flow {
     pub id: usize,
     pub inlines: Vec<Inline>,
     pub alignment: Alignment,
+    /// The source of each inline element in the flow, markers and tags
+    /// included, which is what says which hidden markers belong together.
+    pub spans: Vec<InlineSpan>,
+}
+
+/// An inline element, with its markers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineSpan {
+    pub source: Range<usize>,
+    pub format: Option<InlineFormat>,
+}
+
+/// A way to format words that has a command of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineFormat {
+    Bold,
+    Italic,
+    Strikethrough,
+    /// Markdown has no underline. GitHub keeps `<ins>`, which draws one.
+    Underline,
+    Code,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -100,6 +123,9 @@ pub struct InlineStyle {
     pub highlighted: bool,
     pub script: Script,
     pub link: Option<Arc<str>>,
+    /// Punctuation that is only shown because the caret is beside it. A parse
+    /// never makes any; see [`super::MarkdownDocument::live_flow`].
+    pub marker: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -166,6 +192,8 @@ pub struct ListItem {
     pub marker: Marker,
     pub children: Vec<Node>,
     pub source: Range<usize>,
+    /// The source lines it came from.
+    pub lines: Range<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,7 +251,50 @@ pub(super) fn render(source: &str, base_dir: &Path) -> Vec<Node> {
     let context = Context::default();
     converter.walk_all(&dom::build(source), &context, &mut out);
     converter.flush(&mut out, &context);
+
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(source.match_indices('\n').map(|(index, _)| index + 1))
+        .collect();
+    find_lines(&mut out.nodes, &|range: &Range<usize>| {
+        // A block's source includes the line break that ends it.
+        let last = range.end.saturating_sub(1).max(range.start);
+        let line = |offset: usize| starts.partition_point(|start| *start <= offset);
+        line(range.start) - 1..line(last)
+    });
     out.nodes
+}
+
+fn find_lines(nodes: &mut [Node], lines_of: &impl Fn(&Range<usize>) -> Range<usize>) {
+    for node in nodes {
+        node.lines = lines_of(&node.source);
+        match &mut node.kind {
+            NodeKind::List { items, .. } => {
+                for item in items {
+                    item.lines = lines_of(&item.source);
+                    find_lines(&mut item.children, lines_of);
+                }
+            }
+            NodeKind::Table(table) => {
+                for cell in table.rows.iter_mut().flat_map(|row| &mut row.cells) {
+                    find_lines(&mut cell.children, lines_of);
+                }
+            }
+            NodeKind::Details {
+                summary, children, ..
+            } => {
+                find_lines(summary, lines_of);
+                find_lines(children, lines_of);
+            }
+            NodeKind::HeadingGroup { children, .. }
+            | NodeKind::Quote { children, .. }
+            | NodeKind::Indent(children)
+            | NodeKind::Footnotes(children) => find_lines(children, lines_of),
+            NodeKind::Paragraph(_)
+            | NodeKind::Heading { .. }
+            | NodeKind::Code(_)
+            | NodeKind::Rule => {}
+        }
+    }
 }
 
 /// What an element inherits from the ones around it.
@@ -241,6 +312,7 @@ struct Context {
 struct Output {
     nodes: Vec<Node>,
     inlines: Vec<Inline>,
+    spans: Vec<InlineSpan>,
     /// The task box of the list item being read.
     task: Option<bool>,
 }
@@ -290,6 +362,17 @@ impl Converter<'_> {
     }
 
     fn inline(&mut self, element: &Element, context: &Context, out: &mut Output) {
+        out.spans.push(InlineSpan {
+            source: element.source.clone(),
+            format: match element.tag.as_str() {
+                "b" | "strong" => Some(InlineFormat::Bold),
+                "i" | "em" => Some(InlineFormat::Italic),
+                "code" => Some(InlineFormat::Code),
+                "s" | "strike" | "del" => Some(InlineFormat::Strikethrough),
+                "ins" => Some(InlineFormat::Underline),
+                _ => None,
+            },
+        });
         let mut inner = context.clone();
         let style = &mut inner.style;
         match element.tag.as_str() {
@@ -453,13 +536,14 @@ impl Converter<'_> {
                 if out.nodes.len() == before {
                     // An empty `<h1>` still has the rule under it, and many
                     // READMEs use one as a divider.
-                    let content = self.flow(Vec::new(), &inner);
+                    let content = self.flow(Vec::new(), Vec::new(), &inner);
                     out.nodes.push(Node {
                         kind: NodeKind::Heading {
                             level: inner.heading.unwrap_or(1),
                             content,
                         },
                         source,
+                        lines: 0..0,
                         margin: true,
                     });
                 } else if let [node] = &mut out.nodes[before..] {
@@ -477,6 +561,7 @@ impl Converter<'_> {
                             children,
                         },
                         source,
+                        lines: 0..0,
                         margin: true,
                     });
                 }
@@ -553,6 +638,7 @@ impl Converter<'_> {
         out.nodes.push(Node {
             kind,
             source,
+            lines: 0..0,
             margin: true,
         });
     }
@@ -614,6 +700,7 @@ impl Converter<'_> {
                             marker: Marker::Number(String::new()),
                             children: nodes,
                             source: other.source(),
+                            lines: 0..0,
                         }),
                     }
                     continue;
@@ -633,6 +720,7 @@ impl Converter<'_> {
                 marker,
                 children: out.nodes,
                 source,
+                lines: 0..0,
             });
         }
         NodeKind::List { ordered, items }
@@ -790,6 +878,7 @@ impl Converter<'_> {
     /// End the inline run and make a block of it, unless it is only space.
     fn flush(&mut self, out: &mut Output, context: &Context) {
         let inlines = collapse_whitespace(std::mem::take(&mut out.inlines));
+        let spans = std::mem::take(&mut out.spans);
         if inlines.is_empty() {
             return;
         }
@@ -810,23 +899,25 @@ impl Converter<'_> {
                 at..at
             });
 
-        let content = self.flow(inlines, context);
+        let content = self.flow(inlines, spans, context);
         out.nodes.push(Node {
             kind: match context.heading {
                 Some(level) => NodeKind::Heading { level, content },
                 None => NodeKind::Paragraph(content),
             },
             source,
+            lines: 0..0,
             margin: false,
         });
     }
 
-    fn flow(&mut self, inlines: Vec<Inline>, context: &Context) -> Flow {
+    fn flow(&mut self, inlines: Vec<Inline>, spans: Vec<InlineSpan>, context: &Context) -> Flow {
         self.next_flow += 1;
         Flow {
             id: self.next_flow,
             inlines,
             alignment: context.alignment,
+            spans,
         }
     }
 }

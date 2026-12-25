@@ -929,7 +929,7 @@ mod tests {
 
         assert_eq!(
             std::fs::read_to_string(&path).expect("the file reads back"),
-            "X# Title\n"
+            "# XTitle\n"
         );
         assert!(
             cx.update(|_window, app| workspace

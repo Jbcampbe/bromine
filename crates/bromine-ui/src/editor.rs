@@ -7,7 +7,7 @@
 
 use std::ops::Range;
 
-use bromine_core::{EditKind, TextDocument};
+use bromine_core::{EditKind, TextDocument, word_after, word_before};
 use gpui::{
     App, Bounds, ClipboardItem, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     IntoElement, Pixels, UTF16Selection, Window,
@@ -383,44 +383,6 @@ pub fn grapheme_after(text: &str, offset: usize) -> usize {
             (index + grapheme.len() > offset).then_some(index + grapheme.len())
         })
         .unwrap_or(text.len())
-}
-
-/// The start of the word before the caret, skipping punctuation and space.
-pub fn word_before(text: &str, offset: usize) -> usize {
-    let offset = clamp_boundary(text, offset);
-    let mut index = offset;
-    let mut saw_word = false;
-    for (position, character) in text[..offset].char_indices().rev() {
-        let word = character.is_alphanumeric();
-        if saw_word && !word {
-            return index;
-        }
-        if word {
-            saw_word = true;
-            index = position;
-        } else if saw_word {
-            return index;
-        } else {
-            index = position;
-        }
-    }
-    if saw_word { index } else { 0 }
-}
-
-/// The end of the word after the caret.
-pub fn word_after(text: &str, offset: usize) -> usize {
-    let offset = clamp_boundary(text, offset);
-    let mut saw_word = false;
-    for (position, character) in text[offset..].char_indices() {
-        let word = character.is_alphanumeric();
-        if saw_word && !word {
-            return offset + position;
-        }
-        if word {
-            saw_word = true;
-        }
-    }
-    text.len()
 }
 
 fn clamp_boundary(text: &str, offset: usize) -> usize {

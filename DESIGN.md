@@ -260,19 +260,24 @@ should look the same here as on its repository page.
   break.
 - **The source is the truth.** Every edit reparses the document, so row N stays
   line N and a click can always be turned back into a byte offset.
-- **Markers are hidden until the block is active.** A paragraph reads as prose;
-  clicking it reveals the `**` around a word and the `#` before a heading, in
-  place. That is the Bear arrangement, and it keeps the reading view quiet
+- **The page you write is the page you read.** A block keeps its format while the
+  caret is in it: a heading is large from the moment `# ` is typed, and a bullet
+  is a bullet. Only the markers of the words the caret is in come back, faint, so
+  they can be edited. That is the Bear arrangement, and it keeps the page quiet
   without hiding how the file is written.
+- **Bear is the specification for the keys.** Return goes on with a list and ends
+  it on an empty item, Backspace takes a marker before it takes a line, and the
+  format shortcuts are Bear's own. When a key feels wrong, try it there first.
 - **One accent colour.** Links, active controls, and the caret share `accent`.
   Inline code gets `code_surface`, a blockquote gets `quote_bar`, and nothing
   gets a border it does not need.
 - **Lists are a gutter, not punctuation.** Bullets, numbers, and checkboxes sit
   in a narrow gutter so the text itself starts at the same place on every item.
   Clicking a checkbox rewrites `[ ]` or `[x]` in the source.
-- **A table is a grid, and the pipes are never shown.** Alignment lives in a
-  toolbar above the active table, not in the delimiter row. Cell edits are
-  clamped to the cell's own source range, so typing cannot eat a pipe.
+- **A table is a grid, and the pipes are never shown.** It looks the same while
+  it is edited. Alignment is a control in the status strip, not a row of dashes.
+  Cell edits are clamped to the cell's own source range, so typing cannot eat a
+  pipe.
 - **Images are part of the line.** Badges sit side by side and wrap like words,
   `align="right"` makes text flow around a picture, and GIFs play. A local path
   resolves relative to the Markdown file; `http` and `https` go through the
@@ -283,12 +288,14 @@ should look the same here as on its repository page.
   within it and a `<details>` opens and closes. It is GitHub's sanitized subset
   and not a browser: a `<script>` is shown as text and never run, and a link
   with an unsafe scheme loses its target.
-- **Editing one line does not move the others.** The block with the caret swaps
-  its formatting for its source; an alert keeps its title and an open section
-  stays open while text near them is typed.
+- **Editing one line does not move the others.** Neither does putting the caret
+  in it: a code block's fences appear in its own padding, and a rule's dashes on
+  the rule. HTML and paragraphs with images are the exception, and show their
+  source while the caret is in them.
 - **A very large file is read only.** Past 2 MB or 20,000 rows the view falls
   back to monospace lines and says why. An instant, honest refusal is better
   than a window that freezes while it shapes the file.
 
-The table toolbar is the one piece of chrome that appears on demand. It sits
-above the table it belongs to and is absent everywhere else.
+The table controls are the one piece of chrome that appears on demand. They are
+in the status strip while the caret is in a table, where they cannot push the
+page down or cover it.
