@@ -276,8 +276,8 @@ in a trench coat.
 | `crates/bromine` | The binary: arguments, menu bar, file loading, and window setup. |
 
 That crate boundary is a hard rule, not an aspiration. Every behaviour worth
-trusting lives in core, where tests run headlessly. The full suite is **345
-tests**: 176 core, 10 fixture contracts, 148 views, and 11 CLI. The view tests
+trusting lives in core, where tests run headlessly. The full suite is **351
+tests**: 180 core, 10 fixture contracts, 150 views, and 11 CLI. The view tests
 drive real GPUI frames: they type into the window, double-click a grid cell and
 edit it, click headers and status buttons, dispatch wheel events, send `Cmd+C`,
 `Cmd+S`, and `Cmd+W` through the real keymap, and assert on laid-out bounds.
