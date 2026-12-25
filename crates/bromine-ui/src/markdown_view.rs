@@ -1584,6 +1584,22 @@ mod tests {
         assert_eq!(cx.update(|_window, app| view.read(app).caret()), 0);
     }
 
+    /// Typing at the end of the file, undoing, then redoing used to crash.
+    #[gpui::test]
+    fn typing_at_the_end_can_be_undone_and_redone(cx: &mut TestAppContext) {
+        let (view, cx) = view(cx, "Hello");
+        put_caret(cx, &view, 5);
+        cx.simulate_input(" world");
+
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(text(cx, &view), "Hello");
+        cx.simulate_keystrokes("shift-cmd-z");
+        draw(cx);
+
+        assert_eq!(text(cx, &view), "Hello world");
+        assert_eq!(cx.update(|_window, app| view.read(app).caret()), 11);
+    }
+
     #[gpui::test]
     fn markers_are_hidden_until_their_block_is_active(cx: &mut TestAppContext) {
         let (view, cx) = view(cx, "A **bold** word\n\nSecond\n");

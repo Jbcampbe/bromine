@@ -50,7 +50,8 @@ pub struct UndoOutcome {
 
 #[derive(Debug, Clone)]
 struct UndoStep {
-    /// The range in the current document that this step replaces.
+    /// Where `inserted` sits once the step is applied. Undo replaces this range;
+    /// redo must not, because before the step the same place holds `removed`.
     range: Range<usize>,
     removed: String,
     inserted: String,
@@ -414,9 +415,10 @@ impl TextDocument {
     /// Redo the step that was last undone.
     pub fn redo(&mut self) -> Option<UndoOutcome> {
         let step = self.redo.pop()?;
-        self.splice(step.range.clone(), &step.inserted);
+        let start = step.range.start;
+        self.splice(start..start + step.removed.len(), &step.inserted);
         let outcome = UndoOutcome {
-            range: step.range.start..step.range.start + step.inserted.len(),
+            range: step.range.clone(),
             caret: step.caret_after,
         };
         self.undo.push(step);
@@ -680,6 +682,98 @@ mod tests {
         let redone = document.redo().expect("the edit is redone");
         assert_eq!(document.text(), "aXc");
         assert_eq!(redone.caret, 2);
+    }
+
+    #[test]
+    fn typing_at_the_end_of_the_file_can_be_redone() {
+        let mut document = document("one");
+        document.replace(3..3, " two", 3, 7, EditKind::Typing);
+        document.undo().expect("the typing is undone");
+
+        let redone = document.redo().expect("the typing is redone");
+        assert_eq!(document.text(), "one two");
+        assert_eq!(redone.range, 3..7);
+        assert_eq!(redone.caret, 7);
+    }
+
+    #[test]
+    fn redoing_typing_keeps_the_text_after_it() {
+        let mut document = document("one three");
+        document.replace(4..4, "two ", 4, 8, EditKind::Typing);
+        document.undo().expect("the typing is undone");
+
+        document.redo().expect("the typing is redone");
+        assert_eq!(document.text(), "one two three");
+    }
+
+    #[test]
+    fn redoing_a_deletion_deletes_again() {
+        let mut document = document("abcd");
+        document.replace(2..3, "", 3, 2, EditKind::Backspace);
+        document.replace(1..2, "", 2, 1, EditKind::Backspace);
+        document.undo().expect("the deletion is undone");
+
+        document.redo().expect("the deletion is redone");
+        assert_eq!(document.text(), "ad");
+        document.undo().expect("the deletion is undone again");
+        assert_eq!(document.text(), "abcd");
+    }
+
+    /// Walks a long, mixed history back and forth. Each step must land on the
+    /// exact text the edit left, whatever lengths it removed and inserted.
+    /// Backspace and Delete never insert, as in the views: folding a run of them
+    /// into one step depends on it.
+    #[test]
+    fn any_history_undoes_and_redoes_exactly() {
+        const INSERTS: [&str; 6] = ["", "x", "\n", "é", "word ", "a\nlonger 🙂 paste\n"];
+        const KINDS: [EditKind; 4] = [
+            EditKind::Typing,
+            EditKind::Backspace,
+            EditKind::Delete,
+            EditKind::Other,
+        ];
+
+        for seed in 1..=200_u64 {
+            let mut state = seed;
+            let mut next = |bound: usize| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005) + 1;
+                (state >> 33) as usize % bound
+            };
+
+            let mut document = document("one\ntwo é\nthree\n");
+            let mut texts = vec![document.text().to_string()];
+            for _ in 0..30 {
+                let start = document.clamp_offset(next(document.len() + 1));
+                let end = document.clamp_offset(start + next(6));
+                let kind = KINDS[next(KINDS.len())];
+                let text = match kind {
+                    EditKind::Backspace | EditKind::Delete => "",
+                    EditKind::Typing | EditKind::Other => INSERTS[next(INSERTS.len())],
+                };
+                let steps = document.undo.len();
+                document.replace(start..end, text, end, start + text.len(), kind);
+                if document.undo.len() == steps {
+                    // Folded into the step before, which now ends here.
+                    texts.pop();
+                }
+                texts.push(document.text().to_string());
+            }
+
+            for _ in 0..2 {
+                for text in texts.iter().rev().skip(1) {
+                    document.undo().expect("there is a step to undo");
+                    assert_eq!(document.text(), text, "undo, seed {seed}");
+                    assert_eq!(document.line_starts, line_starts(text), "seed {seed}");
+                }
+                assert!(!document.can_undo());
+                for text in &texts[1..] {
+                    document.redo().expect("there is a step to redo");
+                    assert_eq!(document.text(), text, "redo, seed {seed}");
+                    assert_eq!(document.line_starts, line_starts(text), "seed {seed}");
+                }
+                assert!(!document.can_redo());
+            }
+        }
     }
 
     #[test]

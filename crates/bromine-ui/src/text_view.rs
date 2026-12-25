@@ -1092,6 +1092,24 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_redo_shortcut_brings_back_what_undo_took_away(cx: &mut TestAppContext) {
+        let (view, cx) = view(cx, "tail");
+        cx.simulate_input("abc");
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(text(cx, &view), "abtail");
+
+        cx.simulate_keystrokes("cmd-z cmd-z");
+        assert_eq!(text(cx, &view), "tail");
+
+        cx.simulate_keystrokes("shift-cmd-z");
+        assert_eq!(text(cx, &view), "abctail");
+        assert_eq!(caret(cx, &view), 3);
+        cx.simulate_keystrokes("shift-cmd-z");
+        assert_eq!(text(cx, &view), "abtail");
+        assert_eq!(caret(cx, &view), 2);
+    }
+
+    #[gpui::test]
     fn a_click_places_the_caret_at_the_clicked_column(cx: &mut TestAppContext) {
         let (view, cx) = view(cx, "abcdef\nsecond\n");
         draw(cx);
