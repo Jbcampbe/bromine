@@ -49,6 +49,12 @@ pub fn text_muted() -> Hsla {
     hsla(0.611, 0.07, 0.58, 1.0)
 }
 
+/// Markdown's own punctuation, shown beside the caret. It is there to be edited
+/// rather than read.
+pub fn marker() -> Hsla {
+    hsla(0.611, 0.07, 0.46, 1.0)
+}
+
 /// Emphasis, such as the sorted column.
 pub fn accent() -> Hsla {
     hsla(0.55, 0.70, 0.65, 1.0)
@@ -75,6 +81,12 @@ pub fn selection() -> Hsla {
 /// the row or column it sits in.
 pub fn selection_strong() -> Hsla {
     hsla(0.55, 0.70, 0.65, 0.30)
+}
+
+/// The wash behind selected prose. Unlike a marked cell it is drawn under the
+/// text, so it can be strong enough to see at a glance.
+pub fn selection_text() -> Hsla {
+    hsla(0.55, 0.60, 0.50, 0.38)
 }
 
 /// The wash behind inline code and fenced code blocks.

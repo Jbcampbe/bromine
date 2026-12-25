@@ -6,25 +6,36 @@
 //! that kept an incremental tree would buy speed this app does not need and
 //! lose the guarantee that row N is always line N.
 //!
-//! Bear's behaviour, the one this model exists to support, is that markers are
-//! hidden while a block is inactive and revealed while the caret is inside it.
-//! A row therefore has two renderings: [`Row::text`] and [`Row::runs`] describe
-//! the inactive one, and [`Row::active_runs`] splices the hidden source back in
-//! with the same styles. [`Row::display_to_source`] and
-//! [`Row::source_to_display`] move between them.
+//! Rows are what the editor works on. [`Row::text`] and [`Row::runs`] describe a
+//! line without its markers, and [`Row::active_runs`] splices them back in with
+//! the same styles, for the few blocks that are edited as source.
 //!
-//! Rows are what the editor works on. What a reader sees is the page in
-//! [`render`]: nested blocks and inline runs, laid out the way GitHub does.
+//! What a reader sees is the page in [`render`]: nested blocks and inline runs,
+//! laid out the way GitHub does. Writing happens on that same page, as it does
+//! in Bear, so three modules are about the caret being in it:
+//!
+//! - [`line`] says what a line starts with and where on it a caret can stand.
+//! - [`live`] changes the page around the caret: the markers of the words it is
+//!   in come back, and what is still empty gets a place on the page.
+//! - [`commands`] is what the keys do. Return, Tab, Backspace, and the format
+//!   shortcuts each become one [`SourceEdit`], which is one step to undo.
 
+mod commands;
 mod dom;
 mod highlight;
+mod line;
+mod live;
 mod parse;
 mod render;
 
+pub use commands::{LineFormat, SourceEdit, is_address};
+pub use line::{LineMarker, LinePrefix};
+
 pub use highlight::Token;
 pub use render::{
-    AlertKind, CodeBlock, CodeLine, Flow, ImagePlace, Inline, InlineImage, InlineStyle, InlineText,
-    Length, ListItem, Marker, Node, NodeKind, RenderCell, RenderRow, RenderTable, Script,
+    AlertKind, CodeBlock, CodeLine, Flow, ImagePlace, Inline, InlineFormat, InlineImage,
+    InlineSpan, InlineStyle, InlineText, Length, ListItem, Marker, Node, NodeKind, RenderCell,
+    RenderRow, RenderTable, Script,
 };
 
 use std::ops::Range;
@@ -75,6 +86,8 @@ pub struct Block {
     pub rows: Range<usize>,
     /// Index into [`MarkdownDocument::tables`] when this is a table.
     pub table: Option<usize>,
+    /// Whether this was written as HTML, whatever it is drawn as.
+    pub html: bool,
     /// The alignment an HTML `align` attribute asked for.
     pub alignment: Alignment,
 }
@@ -180,6 +193,9 @@ pub struct Row {
     pub list_depth: usize,
     /// The bullet or number, on the first line of a list item.
     pub list: Option<ListMarker>,
+    /// Whether a list item starts on this line, even when the line itself is
+    /// something else inside that item, such as a heading.
+    pub starts_item: bool,
     pub task: Option<bool>,
     /// Present when this row draws an image.
     pub image: Option<ImageInfo>,
@@ -324,16 +340,27 @@ impl Alignment {
     }
 }
 
-/// One table cell's source range, trimmed of the padding around it.
+/// One table cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableCell {
+    /// The cell's text, without the padding around it.
     pub source: Range<usize>,
+    /// Everything between the cell's pipes.
+    pub room: Range<usize>,
 }
 
 impl TableCell {
     /// The cell's text in `source`.
     pub fn text<'a>(&self, source: &'a str) -> &'a str {
         source.get(self.source.clone()).unwrap_or("")
+    }
+
+    /// The text to show while the caret is at `caret`.
+    ///
+    /// Markdown does not tell a space typed at the end of a cell from the
+    /// padding, so it is the caret that says how much of it was typed.
+    pub fn text_around(&self, caret: usize) -> Range<usize> {
+        self.source.start..self.source.end.max(caret.min(self.room.end))
     }
 }
 
@@ -372,16 +399,21 @@ impl TableBlock {
         }
     }
 
+    /// Every cell, in reading order.
+    fn cells(&self) -> impl DoubleEndedIterator<Item = &TableCell> {
+        self.header.iter().chain(self.rows.iter().flatten())
+    }
+
     /// The grid position holding a source offset.
     pub fn cell_at_offset(&self, offset: usize) -> Option<(usize, usize)> {
         for (column, cell) in self.header.iter().enumerate() {
-            if cell.source.start <= offset && offset <= cell.source.end {
+            if cell.room.start <= offset && offset <= cell.room.end {
                 return Some((0, column));
             }
         }
         for (index, row) in self.rows.iter().enumerate() {
             for (column, cell) in row.iter().enumerate() {
-                if cell.source.start <= offset && offset <= cell.source.end {
+                if cell.room.start <= offset && offset <= cell.room.end {
                     return Some((index + 1, column));
                 }
             }
@@ -596,9 +628,9 @@ impl MarkdownDocument {
         kind: crate::EditKind,
     ) -> Option<CellEdit> {
         let table = self.tables.get(position.table)?.clone();
-        let cell = table.cell(position.row, position.column)?.source.clone();
-        let start = (cell.start + within.start).min(cell.end);
-        let end = (cell.start + within.end).min(cell.end).max(start);
+        let cell = table.cell(position.row, position.column)?;
+        let start = (cell.source.start + within.start).min(cell.room.end);
+        let end = (cell.source.start + within.end).clamp(start, cell.room.end);
         let escaped = escape_cell_text(text);
         let caret_after = start + escaped.len();
 
@@ -609,11 +641,12 @@ impl MarkdownDocument {
         let cell = self
             .tables
             .get(position.table)?
-            .cell(position.row, position.column)?
-            .source
-            .clone();
-        let caret = (start + escaped.len()).min(cell.end).max(cell.start);
-        Some(CellEdit { cell, caret })
+            .cell(position.row, position.column)?;
+        let caret = (start + escaped.len()).clamp(cell.room.start, cell.room.end);
+        Some(CellEdit {
+            cell: cell.source.clone(),
+            caret,
+        })
     }
 
     /// Add an empty body row at `at`, where zero is the first body row.
@@ -756,8 +789,12 @@ impl MarkdownDocument {
 }
 
 fn render_page(text: &TextDocument) -> Vec<Node> {
-    let base_dir = text.path().parent().unwrap_or_else(|| Path::new("."));
-    render::render(text.text(), base_dir)
+    render::render(text.text(), base_dir(text))
+}
+
+/// Where relative images are looked for.
+fn base_dir(text: &TextDocument) -> &Path {
+    text.path().parent().unwrap_or_else(|| Path::new("."))
 }
 
 /// Escape the characters that would break a table cell.
@@ -839,6 +876,8 @@ fn render_table_line(cells: &[String], widths: &[usize], columns: usize) -> Stri
     line
 }
 
+#[cfg(test)]
+mod live_tests;
 #[cfg(test)]
 mod render_tests;
 #[cfg(test)]

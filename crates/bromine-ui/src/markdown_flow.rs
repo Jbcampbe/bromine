@@ -16,8 +16,9 @@ use bromine_core::{
 };
 use gpui::{
     App, Bounds, Corners, Element, ElementId, Entity, FontWeight, GlobalElementId, Hsla,
-    InspectorElementId, IntoElement, LayoutId, Pixels, Point, ShapedLine, SharedString,
-    StrikethroughStyle, Style, TextRun, UnderlineStyle, Window, fill, point, px, size,
+    InspectorElementId, IntoElement, LayoutId, LineLayout, Pixels, Point, ScrollHandle, ShapedLine,
+    SharedString, StrikethroughStyle, Style, TextRun, UnderlineStyle, Window, fill, point, px,
+    size,
 };
 
 use crate::markdown_image::{ImageRequest, ImageState, LoadedImage, image_state};
@@ -28,6 +29,14 @@ use crate::theme;
 const CODE_SCALE: f32 = 0.85;
 pub(crate) const CODE_FONT_SIZE: f32 = 13.6;
 pub(crate) const CODE_LINE_HEIGHT: f32 = CODE_FONT_SIZE * 1.45;
+
+/// A code fence is written in the padding around the code, so that showing it
+/// takes no room.
+const FENCE_FONT_SIZE: f32 = 11.0;
+pub(crate) const FENCE_HEIGHT: f32 = 16.0;
+
+/// How far a selection reaches past the end of a line it goes on from.
+const SELECTED_LINE_BREAK: f32 = 6.0;
 
 /// The space between a floated image and the text beside it.
 const FLOAT_GAP: f32 = 20.0;
@@ -112,6 +121,10 @@ pub(crate) struct FlowLayout {
     pub height: f32,
     /// Floats that reach below the last line, relative to the flow's top.
     pub floats: Vec<Float>,
+    caret_height: f32,
+    /// How far past the text's width the caret can stand. A table column is as
+    /// wide as its widest text, so a space typed after that is in the padding.
+    caret_room: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -120,6 +133,9 @@ struct Piece {
     bounds: Bounds<Pixels>,
     line: usize,
     source: Range<usize>,
+    /// The width of a space after the piece that is not drawn, because it ends
+    /// the line. The caret can still be after it.
+    space: f32,
 }
 
 // Almost every piece is text, so boxing it would cost an allocation per word to
@@ -387,9 +403,6 @@ impl Atoms<'_> {
         base: FlowStyle,
         window: &mut Window,
     ) {
-        if text.is_empty() {
-            return;
-        }
         let mut font_size = base.font_size;
         let mut raise = 0.0;
         match inline.script {
@@ -432,7 +445,9 @@ impl Atoms<'_> {
         if inline.italic {
             face = face.italic();
         }
-        let color = if inline.link.is_some() {
+        let color = if inline.marker {
+            theme::marker()
+        } else if inline.link.is_some() {
             theme::accent()
         } else {
             base.color
@@ -549,7 +564,9 @@ impl Atoms<'_> {
             }
             previous = Some(character);
         }
-        if start < text.len() {
+        // An empty text has one empty word, which gives a line without any
+        // text its height and the caret a place on it.
+        if start < text.len() || text.is_empty() {
             self.word(run, start..text.len(), &shaped, None);
         }
         self.runs.push(ShapedRun {
@@ -731,6 +748,8 @@ pub(crate) fn layout_flow(
             width: constraints.width,
             height: 0.0,
             floats: Vec::new(),
+            caret_height: (style.font_size * 1.3).min(style.line_height),
+            caret_room: if style.tabular { 10.0 } else { 0.0 },
         },
         line: Vec::new(),
         line_width: 0.0,
@@ -927,6 +946,7 @@ impl Breaker<'_> {
             bounds: rect(x, top, placed.width, placed.height),
             line: self.layout.lines.len(),
             source: placed.image.source.clone(),
+            space: 0.0,
         });
         self.floats.push(Float {
             right,
@@ -1004,6 +1024,7 @@ impl Breaker<'_> {
                         bounds: rect(shift + placed.x, image_top, image.width, image.height),
                         line: row,
                         source: image.image.source.clone(),
+                        space: 0.0,
                     });
                     index += 1;
                 }
@@ -1025,10 +1046,11 @@ impl Breaker<'_> {
                     };
                     let start = placed.text.start;
                     let mut stop = line[last].text.end;
-                    if last + 1 < line.len() && run.text[stop..].starts_with(' ') {
+                    let spaced = run.text[stop..].starts_with(' ');
+                    if last + 1 < line.len() && spaced {
                         stop += 1;
                     }
-                    let piece = self.text_piece(
+                    let mut piece = self.text_piece(
                         run,
                         start..stop,
                         shift + placed.x,
@@ -1037,6 +1059,9 @@ impl Breaker<'_> {
                         row,
                         window,
                     );
+                    if last + 1 == line.len() && spaced {
+                        piece.space = self.content.atoms[line[last].atom].space;
+                    }
                     self.layout.pieces.push(piece);
                     index = last + 1;
                 }
@@ -1095,6 +1120,7 @@ impl Breaker<'_> {
             },
             line,
             source,
+            space: 0.0,
         }
     }
 
@@ -1128,89 +1154,171 @@ fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
     Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
 }
 
-/// Lay out a code block: one unwrapped line of text per line of code.
-pub(crate) fn layout_code(code: &CodeBlock, window: &mut Window) -> FlowLayout {
+/// A line of source on its own, such as a code fence.
+pub(crate) struct SourceLine<'a> {
+    pub text: &'a str,
+    pub start: usize,
+}
+
+/// Lay out a code block: one unwrapped line of text per line of code, between
+/// the fences to show, if any.
+pub(crate) fn layout_code(
+    code: &CodeBlock,
+    fences: (Option<SourceLine>, Option<SourceLine>),
+    window: &mut Window,
+) -> FlowLayout {
     let mut layout = FlowLayout {
         pieces: Vec::with_capacity(code.lines.len()),
         lines: Vec::with_capacity(code.lines.len()),
         width: 0.0,
         height: 0.0,
         floats: Vec::new(),
+        caret_height: CODE_LINE_HEIGHT - 2.0,
+        caret_room: 2.0,
     };
-    for (row, line) in code.lines.iter().enumerate() {
-        // The shaper gives a tab no width, so it is drawn as spaces. That line
-        // no longer matches its source byte for byte, and a click on it lands
-        // at the nearer end.
-        let tabs = line.text.contains('\t');
-        let (text, tokens) = if tabs {
-            expand_tabs(&line.text, &line.tokens)
-        } else {
-            (line.text.clone(), line.tokens.clone())
-        };
-        let runs: Vec<TextRun> = tokens
-            .iter()
-            .filter(|(length, _)| *length > 0)
-            .map(|(length, token)| TextRun {
-                len: *length,
-                font: theme::code(),
-                color: theme::code_token(*token),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            })
-            .collect();
-        let shaped = window.text_system().shape_line(
-            SharedString::from(text.clone()),
-            px(CODE_FONT_SIZE),
-            &runs,
-            None,
-        );
-        let width = f32::from(shaped.width);
-        let height = f32::from(shaped.ascent + shaped.descent);
+    let run = |length: usize, color: Hsla| TextRun {
+        len: length,
+        font: theme::code(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    if let Some(fence) = fences.0 {
+        layout.push_fence(&fence, &run(fence.text.len(), theme::marker()), window);
+    }
+    for line in &code.lines {
+        let row = layout.lines.len();
         let top = layout.height;
-        layout.pieces.push(Piece {
-            bounds: rect(0.0, top + (CODE_LINE_HEIGHT - height) / 2.0, width, height),
-            content: Content::Text {
-                shaped,
-                length: text.len(),
-                backdrop: Backdrop::None,
-                inset: 0.0,
-            },
-            line: row,
-            source: line.source.clone(),
-        });
-        layout.width = layout.width.max(width.ceil());
+        let mut x = 0.0;
+        let mut column = 0;
+        for part in split_tabs(&line.text, &line.tokens) {
+            // The shaper gives a tab no width, so it is drawn as the spaces up
+            // to the next tab stop, in a piece that stands for the tab.
+            let source = if line.source.len() == line.text.len() {
+                line.source.start + part.range.start..line.source.start + part.range.end
+            } else {
+                line.source.clone()
+            };
+            let tab = " ".repeat(4 - column % 4);
+            let text = if part.tab {
+                tab.as_str()
+            } else {
+                &line.text[part.range.clone()]
+            };
+            column += text.chars().count();
+            let runs: Vec<TextRun> = if part.tab {
+                vec![run(text.len(), theme::text())]
+            } else {
+                part.tokens
+                    .iter()
+                    .map(|(length, token)| run(*length, theme::code_token(*token)))
+                    .collect()
+            };
+            let shaped = window.text_system().shape_line(
+                SharedString::from(text.to_string()),
+                px(CODE_FONT_SIZE),
+                &runs,
+                None,
+            );
+            let width = f32::from(shaped.width);
+            let height = f32::from(shaped.ascent + shaped.descent);
+            layout.pieces.push(Piece {
+                bounds: rect(x, top + (CODE_LINE_HEIGHT - height) / 2.0, width, height),
+                content: Content::Text {
+                    shaped,
+                    length: text.len(),
+                    backdrop: Backdrop::None,
+                    inset: 0.0,
+                },
+                line: row,
+                source,
+                space: 0.0,
+            });
+            x += width;
+        }
+        layout.width = layout.width.max(x.ceil());
         layout.height += CODE_LINE_HEIGHT;
         layout.lines.push(top..layout.height);
+    }
+    if let Some(fence) = fences.1 {
+        layout.push_fence(&fence, &run(fence.text.len(), theme::marker()), window);
     }
     layout
 }
 
-/// Replace tabs with spaces up to the next multiple of four columns.
-fn expand_tabs(
-    text: &str,
-    tokens: &[(usize, bromine_core::Token)],
-) -> (String, Vec<(usize, bromine_core::Token)>) {
-    let mut out = String::with_capacity(text.len() + 16);
-    let mut lengths = Vec::with_capacity(tokens.len());
-    let mut column = 0;
-    let mut cursor = 0;
-    for (length, token) in tokens {
-        let before = out.len();
-        for character in text[cursor..cursor + length].chars() {
-            if character == '\t' {
-                let spaces = 4 - column % 4;
-                out.extend(std::iter::repeat_n(' ', spaces));
-                column += spaces;
-            } else {
-                out.push(character);
-                column += 1;
-            }
-        }
-        cursor += length;
-        lengths.push((out.len() - before, *token));
+impl FlowLayout {
+    fn push_fence(&mut self, fence: &SourceLine, run: &TextRun, window: &mut Window) {
+        let shaped = shape(fence.text, FENCE_FONT_SIZE, run, window);
+        let width = f32::from(shaped.width);
+        let height = f32::from(shaped.ascent + shaped.descent);
+        let top = self.height;
+        self.pieces.push(Piece {
+            bounds: rect(0.0, top + (FENCE_HEIGHT - height) / 2.0, width, height),
+            content: Content::Text {
+                shaped,
+                length: fence.text.len(),
+                backdrop: Backdrop::None,
+                inset: 0.0,
+            },
+            line: self.lines.len(),
+            source: fence.start..fence.start + fence.text.len(),
+            space: 0.0,
+        });
+        self.width = self.width.max(width.ceil());
+        self.height += FENCE_HEIGHT;
+        self.lines.push(top..self.height);
     }
-    (out, lengths)
+}
+
+/// Part of a line of code: either one tab or a stretch without any.
+struct CodePart {
+    range: Range<usize>,
+    tab: bool,
+    tokens: Vec<(usize, bromine_core::Token)>,
+}
+
+fn split_tabs(text: &str, tokens: &[(usize, bromine_core::Token)]) -> Vec<CodePart> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for piece in text.split_inclusive('\t') {
+        let body = piece.trim_end_matches('\t').len();
+        if body > 0 {
+            let range = start..start + body;
+            let mut at = 0;
+            let tokens = tokens
+                .iter()
+                .filter_map(|(length, token)| {
+                    let token_range = at..at + length;
+                    at += length;
+                    let from = token_range.start.max(range.start);
+                    let to = token_range.end.min(range.end);
+                    (from < to).then(|| (to - from, *token))
+                })
+                .collect();
+            parts.push(CodePart {
+                range,
+                tab: false,
+                tokens,
+            });
+        }
+        if body < piece.len() {
+            parts.push(CodePart {
+                range: start + body..start + piece.len(),
+                tab: true,
+                tokens: Vec::new(),
+            });
+        }
+        start += piece.len();
+    }
+    if parts.is_empty() {
+        parts.push(CodePart {
+            range: 0..0,
+            tab: false,
+            tokens: Vec::new(),
+        });
+    }
+    parts
 }
 
 impl Piece {
@@ -1246,11 +1354,25 @@ impl Piece {
                 ..
             } if *length == self.source.len() => {
                 let local = x - self.bounds.left() - px(*inset);
-                self.source.start + shaped.closest_index_for_x(local).min(*length)
+                self.source.start + closest_index(shaped, local).min(*length)
             }
             _ if x > self.bounds.center().x => self.source.end,
             _ => self.source.start,
         }
+    }
+}
+
+/// The byte offset in a shaped line that is closest to `x`.
+///
+/// GPUI's own answer for anything past the start of the last letter is the end
+/// of the line. Every word here is shaped by itself, so a click on the left
+/// half of the last letter of any word would put the caret behind it.
+pub(crate) fn closest_index(line: &LineLayout, x: Pixels) -> usize {
+    let closest = line.closest_index_for_x(x);
+    let last = line.runs.last().and_then(|run| run.glyphs.last());
+    match last {
+        Some(last) if closest == line.len && x - last.position.x < line.width - x => last.index,
+        _ => closest,
     }
 }
 
@@ -1279,16 +1401,137 @@ impl FlowLayout {
             .map(|piece| piece.source_for_x(position.x))
     }
 
-    /// The offset closest to `x` among the pieces that come from `source`.
-    pub fn source_near(&self, x: Pixels, source: &Range<usize>) -> Option<usize> {
+    /// The offset closest to `x` on one line.
+    pub fn source_on_line(&self, line: usize, x: Pixels) -> Option<usize> {
         self.pieces
             .iter()
-            .filter(|piece| {
-                piece.source.start < source.end.max(source.start + 1)
-                    && piece.source.end > source.start
+            .filter(|piece| piece.line == line)
+            .min_by_key(|piece| horizontal_distance(piece, x))
+            .map(|piece| piece.source_for_x(x))
+    }
+
+    /// The source the whole flow shows.
+    pub fn source(&self) -> Option<Range<usize>> {
+        let start = self.pieces.iter().map(|piece| piece.source.start).min()?;
+        let end = self.pieces.iter().map(|piece| piece.source.end).max()?;
+        Some(start..end)
+    }
+
+    /// The source a line shows, from its first character to its last.
+    pub fn line_source(&self, line: usize) -> Option<Range<usize>> {
+        let pieces = || self.pieces.iter().filter(|piece| piece.line == line);
+        let start = pieces().map(|piece| piece.source.start).min()?;
+        let end = pieces().map(|piece| piece.source.end).max()?;
+        Some(start..end)
+    }
+
+    /// Where each line is, relative to the flow's origin.
+    pub fn line_bounds(&self) -> impl Iterator<Item = Bounds<Pixels>> + '_ {
+        self.lines.iter().enumerate().map(|(index, line)| {
+            let pieces = || self.pieces.iter().filter(|piece| piece.line == index);
+            let left = pieces().map(|piece| f32::from(piece.bounds.left()));
+            let right = pieces().map(|piece| f32::from(piece.bounds.right()));
+            let left = left.fold(f32::MAX, f32::min).min(self.width);
+            let right = right.fold(left, f32::max);
+            rect(left, line.start, right - left, line.end - line.start)
+        })
+    }
+
+    /// How far a source offset is from the nearest one this flow shows.
+    pub fn distance(&self, offset: usize) -> usize {
+        self.pieces
+            .iter()
+            .map(|piece| {
+                piece.source.start.saturating_sub(offset) + offset.saturating_sub(piece.source.end)
             })
-            .min_by_key(|piece| (horizontal_distance(piece, x), piece.line))
-            .map(|piece| piece.source_for_x(x).clamp(source.start, source.end))
+            .min()
+            .unwrap_or(usize::MAX)
+    }
+
+    /// The caret for a source offset, relative to the flow's origin.
+    ///
+    /// Where a line wraps, the offset after the space is the start of the next
+    /// line and the one before it is the end of this one. An offset that is not
+    /// shown, such as one in a hidden marker, goes to the nearest that is.
+    pub fn caret(&self, offset: usize) -> Option<Bounds<Pixels>> {
+        self.caret_line(offset).map(|(_, caret)| caret)
+    }
+
+    /// The caret for a source offset, and the line it is on.
+    pub fn caret_line(&self, offset: usize) -> Option<(usize, Bounds<Pixels>)> {
+        let holds = |piece: &&Piece| piece.source.start <= offset && offset <= piece.source.end;
+        let (x, line) = if let Some(piece) = self.pieces.iter().rfind(holds) {
+            (piece.x_for_source(offset), piece.line)
+        } else {
+            let before = self
+                .pieces
+                .iter()
+                .filter(|piece| piece.source.end < offset)
+                .max_by_key(|piece| (piece.source.end, piece.line));
+            let after = || {
+                self.pieces
+                    .iter()
+                    .filter(|piece| piece.source.start > offset)
+                    .min_by_key(|piece| piece.source.start)
+            };
+            match before {
+                Some(piece) => {
+                    let space = if piece.source.end + 1 == offset {
+                        px(piece.space)
+                    } else {
+                        px(0.0)
+                    };
+                    (piece.bounds.right() + space, piece.line)
+                }
+                None => after().map(|piece| (piece.bounds.left(), piece.line))?,
+            }
+        };
+        let extent = self.lines.get(line)?;
+        let height = self.caret_height.min(extent.end - extent.start);
+        let top = extent.start + (extent.end - extent.start - height) / 2.0;
+        let furthest = self.width.max(2.0) - 2.0 + self.caret_room;
+        let x = f32::from(x).clamp(0.0, furthest);
+        Some((line, rect(x, top, 2.0, height)))
+    }
+
+    /// The part of each line that comes from a stretch of source.
+    fn covered(&self, source: &Range<usize>) -> Vec<(usize, f32, f32)> {
+        let mut out: Vec<(usize, f32, f32)> = Vec::new();
+        for piece in &self.pieces {
+            if piece.source.start >= source.end || piece.source.end < source.start {
+                continue;
+            }
+            let left = piece.x_for_source(source.start).max(piece.bounds.left());
+            let right = piece.x_for_source(source.end).min(piece.bounds.right());
+            let (left, right) = (f32::from(left), f32::from(right.max(left)));
+            match out.iter_mut().find(|(line, ..)| *line == piece.line) {
+                Some((_, start, end)) => {
+                    *start = start.min(left);
+                    *end = end.max(right);
+                }
+                None => out.push((piece.line, left, right)),
+            }
+        }
+        // Going on past the end of a line shows as a little space after it.
+        for (line, _, right) in &mut out {
+            if self
+                .line_source(*line)
+                .is_some_and(|shown| source.end > shown.end)
+            {
+                *right += SELECTED_LINE_BREAK;
+            }
+        }
+        out
+    }
+}
+
+impl FlowLayout {
+    /// How far right the widest line reaches.
+    pub fn right_edge(&self) -> f32 {
+        self.pieces
+            .iter()
+            .map(|piece| f32::from(piece.bounds.right()))
+            .fold(0.0, f32::max)
     }
 }
 
@@ -1296,14 +1539,6 @@ impl FlowLayout {
 impl FlowLayout {
     pub fn line_count(&self) -> usize {
         self.lines.len()
-    }
-
-    /// How far right the widest line reaches.
-    pub fn right_edge(&self) -> f32 {
-        self.pieces
-            .iter()
-            .map(|piece| f32::from(piece.bounds.right()))
-            .fold(0.0, f32::max)
     }
 
     /// Where a source offset is drawn, relative to the flow's origin.
@@ -1332,6 +1567,12 @@ pub(crate) struct FlowElement {
     pub view: Entity<MarkdownView>,
     pub layout: Rc<FlowLayout>,
     pub selection: Range<usize>,
+    /// The caret, when it is in this flow.
+    pub caret: Option<usize>,
+    /// Text an input method has yet to settle on.
+    pub marked: Option<Range<usize>>,
+    /// What scrolls the text sideways, if anything does.
+    pub scroller: Option<ScrollHandle>,
 }
 
 impl IntoElement for FlowElement {
@@ -1392,27 +1633,41 @@ impl Element for FlowElement {
         let visible = window.content_mask().bounds;
         let elapsed = self.view.read(cx).animation_clock();
         let mut next_frame: Option<Duration> = None;
+        let place = |area: Bounds<Pixels>| Bounds::new(bounds.origin + area.origin, area.size);
 
+        // Backdrops first, or they would cover the selection.
+        for piece in &self.layout.pieces {
+            paint_backdrop(piece, place(piece.bounds), window);
+        }
+        if !self.selection.is_empty() {
+            for (line, left, right) in self.layout.covered(&self.selection) {
+                let line = &self.layout.lines[line];
+                let area = rect(left, line.start, right - left, line.end - line.start);
+                window.paint_quad(fill(place(area), theme::selection_text()));
+            }
+        }
         for piece in &self.layout.pieces {
             let area = Bounds::new(bounds.origin + piece.bounds.origin, piece.bounds.size);
             if area.bottom() < visible.top() || area.top() > visible.bottom() {
                 continue;
             }
             paint_piece(piece, area, elapsed, &mut next_frame, window, cx);
-
-            let selection = &self.selection;
-            if selection.start < selection.end
-                && piece.source.start < selection.end
-                && piece.source.end > selection.start
-            {
-                let left = piece.x_for_source(selection.start) + bounds.left();
-                let right = piece.x_for_source(selection.end) + bounds.left();
-                let highlight = Bounds::from_corners(
-                    point(left.max(area.left()), area.top()),
-                    point(right.min(area.right()), area.bottom()),
-                );
-                window.paint_quad(fill(highlight, theme::selection()));
+        }
+        if let Some(marked) = &self.marked {
+            for (line, left, right) in self.layout.covered(marked) {
+                let bottom = self.layout.lines[line].end;
+                let area = rect(left, bottom - 3.0, right - left, 1.0);
+                window.paint_quad(fill(place(area), theme::accent()));
             }
+        }
+        let caret = self
+            .caret
+            .and_then(|caret| self.layout.caret(caret))
+            .map(place);
+        if let Some(caret) = caret
+            && self.selection.is_empty()
+        {
+            window.paint_quad(fill(caret, theme::accent()));
         }
 
         let record = FlowRecord {
@@ -1421,6 +1676,9 @@ impl Element for FlowElement {
         };
         self.view.update(cx, |view, cx| {
             view.record_flow(record);
+            if let Some(caret) = caret {
+                view.record_caret(caret, self.scroller.as_ref(), cx);
+            }
             if let Some(delay) = next_frame {
                 view.schedule_animation_frame(delay, cx);
             }
@@ -1445,47 +1703,37 @@ fn paint_piece(
             }
             let _ = window.paint_image(area, Corners::default(), image.data.clone(), frame, false);
         }
-        Content::Text {
-            shaped,
-            backdrop,
-            inset,
-            ..
-        } => {
-            let pad = |x: f32, y: f32| {
-                Bounds::new(
-                    area.origin - point(px(x), px(y)),
-                    size(
-                        area.size.width + px(2.0 * x),
-                        area.size.height + px(2.0 * y),
-                    ),
-                )
-            };
-            let backdrop = match backdrop {
-                Backdrop::None => None,
-                Backdrop::Code => {
-                    Some(fill(pad(0.0, 2.0), theme::code_surface()).corner_radii(px(6.0)))
-                }
-                Backdrop::Mark => Some(fill(area, theme::highlight())),
-                Backdrop::Keyboard => Some(
-                    fill(pad(0.0, 3.0), theme::surface())
-                        .corner_radii(px(6.0))
-                        .border_widths(px(1.0))
-                        .border_color(theme::border()),
-                ),
-                Backdrop::Missing => Some(
-                    fill(pad(0.0, 3.0), theme::image_placeholder())
-                        .corner_radii(px(4.0))
-                        .border_widths(px(1.0))
-                        .border_color(theme::border()),
-                ),
-            };
-            if let Some(backdrop) = backdrop {
-                window.paint_quad(backdrop);
-            }
+        Content::Text { shaped, inset, .. } => {
             let origin = area.origin + point(px(*inset), px(0.0));
             let _ = shaped.paint(origin, area.size.height, window, cx);
         }
     }
+}
+
+fn paint_backdrop(piece: &Piece, area: Bounds<Pixels>, window: &mut Window) {
+    let Content::Text { backdrop, .. } = &piece.content else {
+        return;
+    };
+    let pad = |y: f32| {
+        Bounds::new(
+            area.origin - point(px(0.0), px(y)),
+            size(area.size.width, area.size.height + px(2.0 * y)),
+        )
+    };
+    let backdrop = match backdrop {
+        Backdrop::None => return,
+        Backdrop::Code => fill(pad(2.0), theme::code_surface()).corner_radii(px(6.0)),
+        Backdrop::Mark => fill(area, theme::highlight()),
+        Backdrop::Keyboard => fill(pad(3.0), theme::surface())
+            .corner_radii(px(6.0))
+            .border_widths(px(1.0))
+            .border_color(theme::border()),
+        Backdrop::Missing => fill(pad(3.0), theme::image_placeholder())
+            .corner_radii(px(4.0))
+            .border_widths(px(1.0))
+            .border_color(theme::border()),
+    };
+    window.paint_quad(backdrop);
 }
 
 #[cfg(test)]

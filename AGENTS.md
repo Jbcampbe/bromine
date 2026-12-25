@@ -53,8 +53,9 @@ build, or a change to the dependency set or profile, pays the full cost.
   source line, which is what the caret, selection, and table editing work on.
   `markdown/dom.rs` and `render.rs` make the page GitHub would show, as a tree of
   `Node`s that each remember their source range. `markdown_page.rs` and
-  `markdown_flow.rs` in `bromine-ui` draw that page, and swap in the source rows
-  for the block being edited.
+  `markdown_flow.rs` in `bromine-ui` draw that page, also while it is edited:
+  `markdown/live.rs` puts the markers beside the caret back into the block it is
+  in. Only HTML and paragraphs with images swap in their source rows.
 - `crates/bromine-ui/` — GPUI views. Depends on `bromine-core` and `gpui`.
 - `crates/bromine/` — the binary. Argument parsing, menu bar, file loading, window setup.
 - `assets/` — `icon.svg` (the icon source) and the committed `AppIcon.icns`.
@@ -214,6 +215,13 @@ them after an upgrade.
   `dispatch_keystroke` hands the character to the input handler only when the key
   event propagates, so `on_key_down` must return immediately while a cell is open
   (Escape is the one exception) or every character arrives twice.
+- **A key context can hold several names.** The Markdown view's is
+  `"TextEditor MarkdownEditor"`, so it gets the shared keys and its own, and the
+  format shortcuts do not reach the plain text view.
+- **`closest_index_for_x` never answers with the last letter.** Past the start of
+  the last glyph it returns the end of the line, so with one shape per word a
+  click on the left half of a word's last letter lands behind it. Use
+  `closest_index` in `markdown_flow.rs`.
 - **Clipboard reads and writes are on `App`.** `cx.write_to_clipboard(
   ClipboardItem::new_string(text))` and `cx.read_from_clipboard()`, which returns
   `Option<ClipboardItem>` (call `.text()` for the string). There is no
@@ -437,6 +445,16 @@ Rules that keep this working:
   continuation); typing, deletion, navigation, clipboard, and undo are shared.
   The grid's undo goes through `TableEdits` in core rather than the view, so a
   cell edit and a row insert share one history.
+- What a key does to Markdown is decided in core. `markdown/commands.rs` turns
+  Return, Tab, Backspace, and each format shortcut into one `SourceEdit`, tested
+  there on strings with a `|` for the caret, and `markdown/line.rs` knows where a
+  caret can stand. In the view, `markdown_view/editing.rs` performs those edits
+  and `markdown_view/motion.rs` does whatever depends on where text was drawn.
+- Bear is the reference for how Markdown editing behaves, and GitHub for how the
+  page looks. Where they disagree about the page GitHub wins: a single Return
+  shows as a line break only until the caret leaves the paragraph.
+- Editing must not move text that is not being edited. A new kind of block needs
+  a place in `the_block_being_edited_stays_where_it_was`.
 - Match the surrounding style. Prefer a doc comment explaining *why* over one
   restating *what*.
 
