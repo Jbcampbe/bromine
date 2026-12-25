@@ -27,6 +27,19 @@ pub struct CsvDocument {
 }
 
 impl CsvDocument {
+    /// A new table: one named column and one empty row.
+    ///
+    /// With no columns there would be no cell to type or paste into, and any
+    /// more than one would be left over in the file of whoever needed fewer.
+    pub fn blank() -> Self {
+        Self {
+            table: Table::new(vec!["column 1".to_string()], vec![vec![String::new()]]),
+            delimiter: b',',
+            repairs: Repairs::default(),
+            lossy: false,
+        }
+    }
+
     /// Serialize the table back to delimited text, quoting where required.
     pub fn to_csv_string(&self) -> Result<String, CoreError> {
         // A table with no columns has nothing to say. Writing it anyway would
@@ -64,6 +77,18 @@ impl CsvDocument {
             path: path.to_path_buf(),
             source,
         })
+    }
+
+    /// Write a table that has no file yet to `path`.
+    ///
+    /// The name decides the delimiter here, because there is no file to have
+    /// detected one from: a `.tsv` full of commas would be a lie.
+    pub fn save_as(&mut self, path: &Path) -> Result<(), CoreError> {
+        let is_tsv = path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("tsv"));
+        self.delimiter = if is_tsv { b'\t' } else { b',' };
+        self.save(path)
     }
 }
 
@@ -368,6 +393,37 @@ mod tests {
         assert_eq!(reread.table, document.table);
 
         std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn a_blank_table_survives_a_round_trip() {
+        let blank = CsvDocument::blank();
+        assert_eq!(
+            (blank.table.column_count(), blank.table.row_count()),
+            (1, 1)
+        );
+
+        let reread = parse_csv(&blank.to_csv_string().unwrap()).unwrap();
+        assert_eq!(reread.table, blank.table);
+    }
+
+    #[test]
+    fn the_name_of_a_new_file_picks_its_delimiter() {
+        // Not `tempdir()`: another test removes that one while this one runs.
+        let directory = std::env::temp_dir().join(format!("bromine-tsv-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut document = parse_csv("a,b\n1,2\n").unwrap();
+
+        for (name, expected) in [
+            ("new.tsv", "a\tb\n1\t2\n"),
+            ("NEW2.TSV", "a\tb\n1\t2\n"),
+            ("new.csv", "a,b\n1,2\n"),
+        ] {
+            let path = directory.join(name);
+            document.save_as(&path).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected, "{name}");
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

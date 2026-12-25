@@ -581,6 +581,27 @@ fn the_html_fixture_keeps_its_content_and_drops_its_scripts() {
     assert_eq!(document.tables().len(), 1, "the fixture has one table");
 }
 
+#[test]
+fn saving_a_new_document_looks_for_its_images_beside_the_file() {
+    let directory = std::env::temp_dir().join(format!("bromine-md-save-as-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("the temporary directory is created");
+    let path = directory.join("notes.md");
+
+    let mut document = MarkdownDocument::from_str(Path::new(""), "![alt](pic.png)\n");
+    document.save_as(&path).expect("the file is written");
+
+    let image = document
+        .rows()
+        .iter()
+        .find_map(|row| row.image.as_ref())
+        .expect("the document has an image");
+    assert_eq!(
+        image.location,
+        ImageLocation::Local(directory.join("pic.png"))
+    );
+    std::fs::remove_dir_all(&directory).expect("the temporary directory is removed");
+}
+
 /// Whether text still holds an opening tag, a closing tag, or a comment.
 ///
 /// A bare `<` in prose is not a tag, so the next character has to be a letter,

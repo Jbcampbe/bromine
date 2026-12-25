@@ -247,7 +247,8 @@ them after an upgrade.
   start a new one.
 - **`prompt_for_paths` is `unimplemented!()` in the test platform.** Any test that
   reaches the open dialog panics, so keep the dialog in its own handler and test
-  the code that handler calls.
+  the code that handler calls. `prompt_for_new_path` does work there: answer it
+  with `cx.simulate_new_path_selection(..)` and then `cx.run_until_parked()`.
 - **`App::set_menus` is a no-op in the test platform.** A menu item and the key
   equivalent printed beside it can only be checked by launching the bundled app;
   the action behind the item is tested through `Workspace::request_quit`.
@@ -359,8 +360,8 @@ There is no rendered-text reader. Assert on view state (`cell_at`,
 document, plus the index of the visible one. `TabView` is an enum over
 `Entity<CsvGrid>`, `Entity<JsonView>`, `Entity<TextView>`, and
 `Entity<MarkdownView>`, so a new format adds a variant and one arm per accessor
-(`path`, `focus_handle`, `focus`, `is_dirty`, `save`) instead of a second
-parallel list of tabs. `Workspace::open` is the only place that has to
+(`location`, `focus_handle`, `focus`, `is_dirty`, `save`, `save_as`) instead of a
+second parallel list of tabs. `Workspace::add` is the only place that has to
 know how a core `Document` becomes a view. Each tab is a live entity, so its
 sort, search, or scroll position survives switching away and back.
 
@@ -383,17 +384,23 @@ Rules that keep this working:
 - **Opening a path that is already open focuses its tab** rather than adding a
   second one. Paths are canonicalized first, so a relative command-line path and
   an absolute dialog path are recognised as the same file.
+- **A tab has a `Location`, not a path.** It is `File` or `Untitled`, and an
+  untitled one has no path at all, so never invent one to compare or write to.
+  `Workspace::save` asks for a name first when the visible tab is untitled; a
+  view's own `save` does nothing there. A new format also needs an arm in
+  `Document::blank`, `Location::untitled`, and `NEW_FORMATS`.
 - **A failed open is reported in the error strip and changes nothing else.** It
   never ends the process, so one bad command-line argument cannot hide the rest.
-- **Shortcuts are actions, not key matching.** `OpenFile`, `CloseTab`, `Quit`,
-  and `Save` are declared in `bromine-ui/src/workspace.rs`, bound with a `None`
+- **Shortcuts are actions, not key matching.** `NewFile`, `OpenFile`, `CloseTab`,
+  `Quit`, and `Save` are declared in `bromine-ui/src/workspace.rs`, bound with a `None`
   context in the binary, and handled by `.on_action` on the workspace root.
   `Save` asks the active tab to write itself, which is the single place an edit
   becomes bytes on disk. Do not move these into a view's `on_key_down`: once a
   binding exists, that listener never sees the keystroke.
 - **The open panel is shared and cannot be reconfigured while it is up.** A
   `prompting` flag stops a second Cmd+O from mutating the panel already on
-  screen.
+  screen. The save panel shares the flag. Neither blocks the window, so whatever
+  is waiting on one must hold the `TabView` itself, never a tab index.
 
 ## Conventions
 

@@ -9,11 +9,12 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use bromine_core::{
-    Alignment, BlockId, CellPosition, EditKind, MarkdownDocument, Row, RowKind, UndoOutcome,
+    Alignment, BlockId, CellPosition, CoreError, EditKind, Location, MarkdownDocument, Row,
+    RowKind, UndoOutcome,
 };
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Div, Element, ElementId, Entity,
@@ -23,6 +24,7 @@ use gpui::{
     uniform_list,
 };
 
+use crate::csv_grid::plural;
 use crate::editor::{self, EditorState, TextInputBridge};
 use crate::markdown_flow::FlowRecord;
 use crate::markdown_page::{PageCache, page_elements};
@@ -68,7 +70,7 @@ fn distance(bounds: &Bounds<Pixels>, position: Point<Pixels>) -> f32 {
 }
 
 pub struct MarkdownView {
-    path: PathBuf,
+    location: Location,
     focus_handle: FocusHandle,
     pub(crate) document: MarkdownDocument,
     pub(crate) editor: EditorState,
@@ -91,7 +93,11 @@ pub struct MarkdownView {
 }
 
 impl MarkdownView {
-    pub fn new(path: PathBuf, document: MarkdownDocument, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        location: impl Into<Location>,
+        document: MarkdownDocument,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let read_only = if document.text().len() > MAX_FILE_BYTES {
             Some(SharedString::from(format!(
                 "read only: {} KB is over the {MAX_FILE_BYTES} byte editing limit",
@@ -106,12 +112,20 @@ impl MarkdownView {
             None
         };
 
+        // A file opens as a page to read, with no caret in it. A new document is
+        // there to be typed into, and without one it would be a blank window.
+        let location = location.into();
+        let active_block = match location {
+            Location::File(_) => None,
+            Location::Untitled(_) => document.block_of_offset(0),
+        };
+
         Self {
-            path,
+            location,
             focus_handle: cx.focus_handle(),
             document,
             editor: EditorState::new(0),
-            active_block: None,
+            active_block,
             cell: None,
             row_layouts: RowLayouts::default(),
             cell_layouts: CellLayouts::default(),
@@ -126,8 +140,9 @@ impl MarkdownView {
         }
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// The file this document is in, or its working name.
+    pub fn location(&self) -> &Location {
+        &self.location
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -167,11 +182,32 @@ impl MarkdownView {
     }
 
     /// Write the document back over its file.
+    ///
+    /// An untitled document has none, so the workspace asks for a name and
+    /// calls [`Self::save_as`] instead.
     pub fn save(&mut self, cx: &mut Context<Self>) {
-        match self.document.save() {
-            Ok(()) => self.save_error = None,
-            Err(error) => self.save_error = Some(SharedString::from(error.to_string())),
+        if self.location.path().is_some() {
+            let saved = self.document.save();
+            self.report_save(saved, cx);
         }
+    }
+
+    /// Write the document to `path`, which is its file from then on.
+    ///
+    /// When the write fails the document stays where it was, so an untitled one
+    /// asks for a name again.
+    pub fn save_as(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let saved = self.document.save_as(&path);
+        if saved.is_ok() {
+            self.location = path.into();
+        }
+        self.report_save(saved, cx);
+    }
+
+    fn report_save(&mut self, saved: Result<(), CoreError>, cx: &mut Context<Self>) {
+        self.save_error = saved
+            .err()
+            .map(|error| SharedString::from(error.to_string()));
         cx.notify();
     }
 
@@ -1033,6 +1069,8 @@ impl MarkdownView {
         let column = self.document.text().column_of(self.editor.caret) + 1;
         let dirty = self.document.is_dirty();
 
+        let lines = self.document.text().line_count();
+
         let mut strip = div()
             .debug_selector(|| "markdown-status".to_string())
             .flex()
@@ -1054,10 +1092,7 @@ impl MarkdownView {
                 div()
                     .text_xs()
                     .text_color(theme::text_muted())
-                    .child(SharedString::from(format!(
-                        "{} lines",
-                        self.document.text().line_count()
-                    ))),
+                    .child(SharedString::from(format!("{lines} line{}", plural(lines)))),
             )
             .child(div().flex_1());
 
@@ -1081,7 +1116,7 @@ impl MarkdownView {
                     } else {
                         theme::text_muted()
                     })
-                    .child(if dirty { "unsaved changes" } else { "saved" }),
+                    .child(self.location.saved_state(dirty)),
             );
         }
 

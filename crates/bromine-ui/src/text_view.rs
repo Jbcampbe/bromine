@@ -6,9 +6,9 @@
 //! elements. Long lines are reached by scrolling sideways, never by wrapping:
 //! a line number has to describe the line beside it.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use bromine_core::TextDocument;
+use bromine_core::{CoreError, Location, TextDocument};
 use gpui::{
     Bounds, Context, Div, ElementId, FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Point, Render, ScrollHandle, ScrollWheelEvent, SharedString, Stateful,
@@ -16,6 +16,7 @@ use gpui::{
     prelude::*, px,
 };
 
+use crate::csv_grid::plural;
 use crate::editor::{self, EditorState};
 use crate::text_actions::{
     Backspace, Copy, Cut, Delete, DocumentEnd, DocumentStart, Down, End, Enter, Home, Left,
@@ -91,7 +92,7 @@ impl DisplayLine {
 
 /// An editable plain-text document.
 pub struct TextView {
-    path: PathBuf,
+    location: Location,
     document: TextDocument,
     editor: EditorState,
     body_scroll: ScrollHandle,
@@ -103,11 +104,15 @@ pub struct TextView {
 }
 
 impl TextView {
-    pub fn new(path: PathBuf, document: TextDocument, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        location: impl Into<Location>,
+        document: TextDocument,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let advance = measure_advance(cx.text_system());
         let content_width = widest_line_width(document.text(), advance);
         Self {
-            path,
+            location: location.into(),
             document,
             editor: EditorState::default(),
             body_scroll: ScrollHandle::new(),
@@ -119,8 +124,9 @@ impl TextView {
         }
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// The file this document is in, or its working name.
+    pub fn location(&self) -> &Location {
+        &self.location
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -156,11 +162,32 @@ impl TextView {
     }
 
     /// Write the document back over its file.
+    ///
+    /// An untitled document has none, so the workspace asks for a name and
+    /// calls [`Self::save_as`] instead.
     pub fn save(&mut self, cx: &mut Context<Self>) {
-        match self.document.save() {
-            Ok(()) => self.save_error = None,
-            Err(error) => self.save_error = Some(SharedString::from(error.to_string())),
+        if self.location.path().is_some() {
+            let saved = self.document.save();
+            self.report_save(saved, cx);
         }
+    }
+
+    /// Write the document to `path`, which is its file from then on.
+    ///
+    /// When the write fails the document stays where it was, so an untitled one
+    /// asks for a name again.
+    pub fn save_as(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let saved = self.document.save_as(&path);
+        if saved.is_ok() {
+            self.location = path.into();
+        }
+        self.report_save(saved, cx);
+    }
+
+    fn report_save(&mut self, saved: Result<(), CoreError>, cx: &mut Context<Self>) {
+        self.save_error = saved
+            .err()
+            .map(|error| SharedString::from(error.to_string()));
         cx.notify();
     }
 
@@ -481,6 +508,7 @@ impl TextView {
     fn status_strip(&self) -> Div {
         let line = self.document.line_of(self.editor.caret) + 1;
         let column = self.document.column_of(self.editor.caret) + 1;
+        let lines = self.document.line_count();
 
         let mut strip = div()
             .debug_selector(|| "text-status".to_string())
@@ -503,10 +531,7 @@ impl TextView {
                 div()
                     .text_xs()
                     .text_color(theme::text_muted())
-                    .child(SharedString::from(format!(
-                        "{} lines",
-                        self.document.line_count()
-                    ))),
+                    .child(SharedString::from(format!("{lines} line{}", plural(lines)))),
             )
             .child(div().flex_1());
 
@@ -528,11 +553,7 @@ impl TextView {
                     } else {
                         theme::text_muted()
                     })
-                    .child(if self.document.is_dirty() {
-                        "unsaved changes"
-                    } else {
-                        "saved"
-                    }),
+                    .child(self.location.saved_state(self.document.is_dirty())),
             );
         }
 
@@ -1018,7 +1039,7 @@ mod tests {
     use super::*;
     use bromine_core::TextDocument;
     use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, point};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn view<'a>(
         cx: &'a mut TestAppContext,

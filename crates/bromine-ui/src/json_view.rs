@@ -11,9 +11,7 @@
 //! document is 400k lines; creating that many elements would make the window
 //! unusable.
 
-use std::path::{Path, PathBuf};
-
-use bromine_core::JsonDocument;
+use bromine_core::{JsonDocument, Location};
 use gpui::{
     Context, Div, ElementId, FocusHandle, Font, MouseButton, MouseDownEvent, Render, ScrollHandle,
     ScrollWheelEvent, SharedString, Stateful, TextSystem, Window, div, font, point, prelude::*, px,
@@ -67,7 +65,7 @@ pub enum JsonMode {
 /// `String`, so the line count and the lines that are drawn cannot disagree: both
 /// come from the same vector. Switching modes rebuilds that vector.
 pub struct JsonView {
-    path: PathBuf,
+    location: Location,
     document: JsonDocument,
     mode: JsonMode,
     /// The whole document, one entry per line, in the current mode.
@@ -90,13 +88,17 @@ pub struct JsonView {
 
 impl JsonView {
     /// Build a view over a document that has already been parsed. Starts pretty.
-    pub fn new(path: PathBuf, document: JsonDocument, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        location: impl Into<Location>,
+        document: JsonDocument,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let text = document.pretty();
         let lines = split_lines(&text);
         let line_width = widest_line_width(&text, cx.text_system());
 
         Self {
-            path,
+            location: location.into(),
             document,
             mode: JsonMode::Pretty,
             lines,
@@ -108,9 +110,9 @@ impl JsonView {
         }
     }
 
-    /// The file this document came from.
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// The file this document is in.
+    pub fn location(&self) -> &Location {
+        &self.location
     }
 
     /// The handle that makes the view the target of key events.
@@ -571,6 +573,8 @@ fn thumb_length(track: f32, overflow: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
+
     use bromine_core::parse_json;
     use gpui::{
         Entity, Modifiers, Pixels, Point, ScrollDelta, TestAppContext, TouchPhase,
