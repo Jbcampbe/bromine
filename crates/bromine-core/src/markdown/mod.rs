@@ -564,6 +564,16 @@ impl MarkdownDocument {
         self.text.save()
     }
 
+    /// Write the document to `path` and keep it there from now on.
+    ///
+    /// The page is rendered again because relative images are looked for beside
+    /// the file, and the file has just moved.
+    pub fn save_as(&mut self, path: &Path) -> Result<(), CoreError> {
+        self.text.save_as(path)?;
+        self.reparse();
+        Ok(())
+    }
+
     fn reparse(&mut self) {
         let (rows, blocks, tables) = parse::parse(&self.text);
         self.rows = rows;

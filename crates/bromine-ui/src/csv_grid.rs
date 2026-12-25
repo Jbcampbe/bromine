@@ -2,11 +2,11 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use bromine_core::{
-    CaretMove, CsvDocument, Direction, EditKind, EditOutcome, RowView, SortKey, StepId, Table,
-    TableEdits, UndoOutcome,
+    CaretMove, CoreError, CsvDocument, Direction, EditKind, EditOutcome, Location, RowView,
+    SortKey, StepId, Table, TableEdits, UndoOutcome,
 };
 use gpui::{
     App, Bounds, ClipboardItem, Context, Div, ElementId, EntityInputHandler, FocusHandle, Font,
@@ -196,7 +196,7 @@ impl editor::TextBuffer for CellBuffer<'_> {
 /// row drawn at a given position can always be traced back to a stable table
 /// index, which is what a later edit has to target.
 pub struct CsvGrid {
-    path: PathBuf,
+    location: Location,
     document: CsvDocument,
     view: RowView,
     /// One width per column, measured once at load from the widest value the
@@ -258,11 +258,22 @@ pub struct CsvGrid {
 
 impl CsvGrid {
     /// Build a grid over a document that has already been parsed.
-    pub fn new(path: PathBuf, document: CsvDocument, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        location: impl Into<Location>,
+        document: CsvDocument,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let location = location.into();
         let view = RowView::new(&document.table);
         let column_widths = measure_columns(&document, cx.text_system());
+        // A new table is there to be filled, so a paste already has somewhere
+        // to land.
+        let selection = match location {
+            Location::File(_) => Selection::None,
+            Location::Untitled(_) => Selection::cell(0, 0),
+        };
         Self {
-            path,
+            location,
             document,
             view,
             dragged_widths: vec![None; column_widths.len()],
@@ -272,7 +283,7 @@ impl CsvGrid {
             gesture_axis: None,
             body_scroll: ScrollHandle::new(),
             gutter_scroll: ScrollHandle::new(),
-            selection: Selection::None,
+            selection,
             mark_drag: None,
             sort_before_click: None,
             edits: TableEdits::default(),
@@ -287,9 +298,9 @@ impl CsvGrid {
         }
     }
 
-    /// The file this document came from.
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// The file this document is in, or its working name.
+    pub fn location(&self) -> &Location {
+        &self.location
     }
 
     /// The handle that makes the grid the target of key events.
@@ -748,26 +759,51 @@ impl CsvGrid {
     /// action. The grid no longer listens for Cmd+S itself: actions run before
     /// key listeners, so one global binding is the honest place for it. An open
     /// cell is committed first, because a save has to write what is on screen.
+    /// An untitled table has nowhere to go, so the workspace asks for a name and
+    /// calls [`Self::save_as`] instead.
     pub fn save(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.location.path().map(PathBuf::from) {
+            self.write(cx, |document| document.save(&path));
+        }
+    }
+
+    /// Give an untitled table its file and write it there.
+    ///
+    /// When the write fails the table stays untitled, so the next save asks for
+    /// a name again.
+    pub fn save_as(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.write(cx, |document| document.save_as(&path)) {
+            self.location = path.into();
+        }
+    }
+
+    /// Commit what is open and write it, returning whether it reached the disk.
+    fn write(
+        &mut self,
+        cx: &mut Context<Self>,
+        save: impl FnOnce(&mut CsvDocument) -> Result<(), CoreError>,
+    ) -> bool {
         self.commit(cx);
+        cx.notify();
 
         if self.document.lossy {
             self.save_error = Some(SharedString::from(
                 "not saved: this file is not valid UTF-8, so writing it back would lose data",
             ));
-            cx.notify();
-            return;
+            return false;
         }
 
-        match self.document.save(&self.path) {
+        match save(&mut self.document) {
             Ok(()) => {
                 self.saved_head = self.edits.head();
                 self.save_error = None;
+                true
             }
-            Err(error) => self.save_error = Some(SharedString::from(error.to_string())),
+            Err(error) => {
+                self.save_error = Some(SharedString::from(error.to_string()));
+                false
+            }
         }
-
-        cx.notify();
     }
 
     /// Rebuild everything an edit to more than one cell has to keep in step.
@@ -903,6 +939,16 @@ impl CsvGrid {
 
     fn clear_query(&mut self, cx: &mut Context<Self>) {
         self.set_query(String::new(), cx);
+    }
+
+    /// Point the keyboard at the filter, by dropping the mark that would
+    /// otherwise take the next paste or Backspace.
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit(cx);
+        self.selection = Selection::None;
+        self.notice = None;
+        self.focus(window);
+        cx.notify();
     }
 
     /// Go back to file order.
@@ -1080,11 +1126,14 @@ impl CsvGrid {
         let total = self.total_row_count();
         let columns = self.column_count();
         let dirty = self.is_dirty(cx);
-        let counts = if self.view.len() == total {
-            format!("{total} rows, {columns} columns")
-        } else {
-            format!("{} of {total} rows, {columns} columns", self.view.len())
-        };
+        let mut counts = format!(
+            "{total} row{}, {columns} column{}",
+            plural(total),
+            plural(columns)
+        );
+        if self.view.len() != total {
+            counts = format!("{} of {counts}", self.view.len());
+        }
 
         let mut bar = div()
             .debug_selector(|| "status-bar".to_string())
@@ -1192,11 +1241,7 @@ impl CsvGrid {
                 } else {
                     theme::text_muted()
                 })
-                .child(SharedString::from(if dirty {
-                    "unsaved changes"
-                } else {
-                    "saved"
-                })),
+                .child(self.location.saved_state(dirty)),
         )
     }
 
@@ -1219,16 +1264,28 @@ impl CsvGrid {
             .on_click(cx.listener(move |this, _event, _window, cx| action(this, cx)))
     }
 
-    fn search_bar(&self, cx: &Context<Self>) -> Div {
+    fn search_bar(&self, window: &Window, cx: &Context<Self>) -> Div {
         let query = self.view.query();
         let searching = !query.is_empty();
+        // Typing always filters, but a mark takes Backspace and paste for
+        // itself. The caret shows when those belong to the filter instead.
+        let has_caret = self.selection.is_none()
+            && self.session.is_none()
+            && self.focus_handle.is_focused(window);
+        let caret = || {
+            div()
+                .flex_shrink_0()
+                .w(px(1.0))
+                .h(px(14.0))
+                .bg(theme::accent())
+        };
         let matches = self.view.len();
 
-        let count = if searching {
-            format!("{matches} of {} rows", self.total_row_count())
-        } else {
-            format!("{} rows", self.total_row_count())
-        };
+        let total = self.total_row_count();
+        let mut count = format!("{total} row{}", plural(total));
+        if searching {
+            count = format!("{matches} of {count}");
+        }
 
         div()
             .flex()
@@ -1242,25 +1299,47 @@ impl CsvGrid {
             .border_color(theme::border())
             .child(
                 div()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child("search"),
-            )
-            .child(
-                div()
+                    .id("search-box")
+                    .debug_selector(|| "search-box".to_string())
+                    .flex()
+                    .flex_row()
+                    .items_center()
                     .flex_1()
                     .min_w(px(0.0))
-                    .truncate()
-                    .text_color(if searching {
-                        theme::text()
-                    } else {
-                        theme::text_muted()
-                    })
-                    .child(SharedString::from(if searching {
-                        query.to_string()
-                    } else {
-                        "type to filter rows".to_string()
-                    })),
+                    .cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event: &MouseDownEvent, window, cx| {
+                            this.focus_search(window, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .mr_2()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child("search"),
+                    )
+                    .when(has_caret && !searching, |el| el.child(caret()))
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_color(if searching {
+                                theme::text()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .child(SharedString::from(if searching {
+                                // A pasted cell can hold a line break, and the
+                                // bar has one line to show it on.
+                                query.replace(['\r', '\n'], " ")
+                            } else {
+                                "type to filter rows".to_string()
+                            })),
+                    )
+                    .when(has_caret && searching, |el| el.child(caret())),
             )
             .child(
                 div()
@@ -2119,7 +2198,7 @@ impl Render for CsvGrid {
                     }
                 }),
             )
-            .child(self.search_bar(cx))
+            .child(self.search_bar(window, cx))
             .children(self.find_bar(cx))
             .child(self.body(cx))
             .child(self.status_bar(cx))
@@ -2414,7 +2493,7 @@ fn column_label(column: usize) -> String {
     label
 }
 
-fn plural(count: usize) -> &'static str {
+pub(crate) fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
 

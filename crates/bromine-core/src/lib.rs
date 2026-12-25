@@ -19,6 +19,7 @@ mod edits;
 mod error;
 mod find;
 mod json;
+mod location;
 mod markdown;
 mod table;
 mod text;
@@ -30,6 +31,7 @@ pub use edits::{CaretMove, EditOutcome, StepId, TableEdits};
 pub use error::CoreError;
 pub use find::{Needle, count_matches, find_next, replace_all};
 pub use json::{JsonDocument, load_json, parse_json};
+pub use location::Location;
 pub use markdown::{
     AlertKind, Alignment, Block, BlockId, BlockKind, CellEdit, CellPosition, CodeBlock, CodeLine,
     Flow, ImageInfo, ImageLocation, ImagePlace, Inline, InlineImage, InlineStyle, InlineText,
@@ -88,6 +90,21 @@ pub enum Document {
     Text(TextDocument),
 }
 
+impl Document {
+    /// An empty document of `format`, for a file that does not exist yet.
+    ///
+    /// New JSON is a text document: the JSON engine only reads, and an empty
+    /// file is not valid JSON for it to read in the first place.
+    pub fn blank(format: Format) -> Self {
+        let nowhere = std::path::Path::new("");
+        match format {
+            Format::Csv => Self::Csv(CsvDocument::blank()),
+            Format::Markdown => Self::Markdown(MarkdownDocument::from_str(nowhere, "")),
+            Format::Json | Format::Text => Self::Text(TextDocument::from_str(nowhere, "")),
+        }
+    }
+}
+
 /// Load whatever `path` holds, or explain why it cannot be shown.
 ///
 /// This is the only place that decides which format engine to use. Keeping the
@@ -136,6 +153,18 @@ mod tests {
 
         assert_eq!(document.table.column_count(), 0);
         assert_eq!(document.table.row_count(), 0);
+    }
+
+    #[test]
+    fn a_blank_document_can_be_edited_whatever_its_format() {
+        assert!(matches!(Document::blank(Format::Csv), Document::Csv(_)));
+        assert!(matches!(
+            Document::blank(Format::Markdown),
+            Document::Markdown(_)
+        ));
+        assert!(matches!(Document::blank(Format::Text), Document::Text(_)));
+        // The JSON view cannot write, so a new JSON file is typed as text.
+        assert!(matches!(Document::blank(Format::Json), Document::Text(_)));
     }
 
     #[test]

@@ -25,4 +25,4 @@ pub use json_view::{JsonMode, JsonView};
 pub use markdown_view::MarkdownView;
 pub use text_actions::bind_text_editor_keys;
 pub use text_view::TextView;
-pub use workspace::{CloseTab, OpenFile, Quit, Save, Workspace};
+pub use workspace::{CloseTab, NewFile, OpenFile, Quit, Save, Workspace};

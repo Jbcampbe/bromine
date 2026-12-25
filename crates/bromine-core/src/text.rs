@@ -462,6 +462,19 @@ impl TextDocument {
         self.dirty = false;
         Ok(())
     }
+
+    /// Write the document to `path` and keep it there from now on.
+    ///
+    /// A write that fails leaves the document where it was, so a later save
+    /// does not aim at a file that was never made.
+    pub fn save_as(&mut self, path: &Path) -> Result<(), CoreError> {
+        let before = std::mem::replace(&mut self.path, path.to_path_buf());
+        let saved = self.save();
+        if saved.is_err() {
+            self.path = before;
+        }
+        saved
+    }
 }
 
 fn detect_line_ending(source: &str) -> LineEnding {
@@ -491,6 +504,26 @@ mod tests {
             std::env::temp_dir().join(format!("bromine-text-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&directory).expect("the temporary directory is created");
         directory
+    }
+
+    #[test]
+    fn save_as_moves_the_document_only_when_the_write_works() {
+        let directory = temp_dir("save-as");
+        let mut document = TextDocument::from_str(Path::new(""), "");
+        document.replace(0..0, "hello", 0, 5, EditKind::Typing);
+
+        let missing = directory.join("absent").join("notes.txt");
+        assert!(document.save_as(&missing).is_err());
+        assert_eq!(document.path(), Path::new(""));
+        assert!(document.is_dirty());
+
+        let path = directory.join("notes.txt");
+        document.save_as(&path).expect("the file is written");
+        assert_eq!(document.path(), path);
+        assert!(!document.is_dirty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello");
+
+        std::fs::remove_dir_all(&directory).expect("the temporary directory is removed");
     }
 
     #[test]

@@ -58,7 +58,9 @@ upload, no telemetry.
 Click a column header to sort it. Numeric columns sort as numbers, so `9` comes
 before `10`, clicking the same header again reverses the order, and `clear sort`
 goes back to file order. Type into the
-search bar to filter as you type; each tab keeps its own sort and query.
+search bar to filter as you type; each tab keeps its own sort and query. `Cmd+V`
+pastes one value into the search when nothing is marked. A caret in the search bar
+says so, and clicking the bar drops the mark to get there.
 
 A mark is a block of cells, a run of rows, or a run of columns. Click a cell, a
 row number, or a column letter, or move the mark with the arrow keys. Drag,
@@ -117,8 +119,8 @@ These work on whatever is marked, with no cell open:
 
 A paste that runs past the last row or column adds the ones it needs. One copied
 value, or a block that fits a whole number of times, fills the whole mark. Rows
-move only in file order, so clear the sort and the filter first. `Backspace` edits
-the filter when nothing is marked.
+move only in file order, so clear the sort and the filter first. `Backspace` and
+`Cmd+V` edit the filter when nothing is marked.
 
 Double-click a column name to rename it, or mark the column and press `Enter`.
 Drag the right edge of a header to resize the column, and double-click that edge
@@ -186,6 +188,18 @@ back.
 
 Every edit, in either view, supports undo and redo. Typing and runs of
 backspace coalesce into one step, and moving the caret starts a new one.
+
+## New files
+
+`Cmd+N` asks what to make, and one letter answers: `C` for CSV, `J` for JSON, `M`
+for Markdown, `T` for text. The new tab is untitled and nothing is on disk until
+`Cmd+S`, which asks for a name and a folder the first time. A name without an
+extension gets the right one, and a CSV saved as `.tsv` is written with tabs.
+
+- A new CSV starts as one column and one row, with its cell marked: paste a block
+  and the table grows to fit, or press `Enter` to type.
+- A new JSON file is edited as plain text, because the JSON view only reads. Close
+  it and open it again to see it formatted.
 
 ## Tabs, edits, and saves
 
@@ -262,8 +276,8 @@ in a trench coat.
 | `crates/bromine` | The binary: arguments, menu bar, file loading, and window setup. |
 
 That crate boundary is a hard rule, not an aspiration. Every behaviour worth
-trusting lives in core, where tests run headlessly. The full suite is **238
-tests**: 116 core, 10 fixture contracts, 101 views, and 11 CLI. The view tests
+trusting lives in core, where tests run headlessly. The full suite is **345
+tests**: 176 core, 10 fixture contracts, 148 views, and 11 CLI. The view tests
 drive real GPUI frames: they type into the window, double-click a grid cell and
 edit it, click headers and status buttons, dispatch wheel events, send `Cmd+C`,
 `Cmd+S`, and `Cmd+W` through the real keymap, and assert on laid-out bounds.

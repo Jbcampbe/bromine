@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use bromine_ui::{CloseTab, OpenFile, Quit, Save, Workspace, bind_text_editor_keys};
+use bromine_ui::{CloseTab, NewFile, OpenFile, Quit, Save, Workspace, bind_text_editor_keys};
 use gpui::{
     App, Application, AsyncApp, Bounds, Context, Entity, KeyBinding, Menu, MenuItem, SharedString,
     SystemMenuType, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, prelude::*,
@@ -156,6 +156,7 @@ fn main() {
         // Global, unbound-by-context shortcuts, so they work no matter which
         // tab has focus.
         cx.bind_keys([
+            KeyBinding::new("cmd-n", NewFile, None),
             KeyBinding::new("cmd-o", OpenFile, None),
             KeyBinding::new("cmd-w", CloseTab, None),
             KeyBinding::new("cmd-q", Quit, None),
@@ -179,6 +180,7 @@ fn main() {
             Menu {
                 name: "File".into(),
                 items: vec![
+                    MenuItem::action("New\u{2026}", NewFile),
                     MenuItem::action("Open\u{2026}", OpenFile),
                     MenuItem::action("Save", Save),
                     MenuItem::separator(),

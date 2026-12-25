@@ -154,12 +154,77 @@ fn a_paste_into_a_sorted_view_lands_on_the_rows_that_were_shown(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn pasting_with_nothing_marked_says_what_to_do(cx: &mut TestAppContext) {
+fn pasting_a_block_with_nothing_marked_says_what_to_do(cx: &mut TestAppContext) {
     let (grid, cx) = ready(cx);
-    copy(cx, "x");
+    for block in ["x\ty", "x\ny"] {
+        copy(cx, block);
+        cx.simulate_keystrokes("cmd-v");
+        assert!(!dirty(cx, &grid));
+        assert_eq!(query(cx, &grid), "", "a block is not a filter");
+        assert!(cx.update(|_window, app| grid.read(app).notice.is_some()));
+    }
+
+    // The next paste that works takes the complaint away.
+    copy(cx, "ada");
     cx.simulate_keystrokes("cmd-v");
+    assert!(cx.update(|_window, app| grid.read(app).notice.is_none()));
+}
+
+#[gpui::test]
+fn pasting_with_nothing_marked_goes_into_the_filter(cx: &mut TestAppContext) {
+    let (grid, cx) = ready(cx);
+    // The line break a copied line brings along is not part of the search.
+    copy(cx, "la\n");
+    cx.simulate_keystrokes("a cmd-v");
+
+    assert_eq!(query(cx, &grid), "ala", "it lands after what was typed");
+    assert_eq!(column_values(cx, &grid, 0), ["alan"]);
     assert!(!dirty(cx, &grid));
-    assert!(cx.update(|_window, app| grid.read(app).notice.is_some()));
+}
+
+#[gpui::test]
+fn clicking_the_search_box_takes_the_paste_away_from_the_mark(cx: &mut TestAppContext) {
+    let (grid, cx) = ready(cx);
+    copy(cx, "grace");
+    click_at(cx, "row-0", 10.0);
+    draw(cx);
+
+    click(cx, "search-box");
+    assert_eq!(mark(cx, &grid), Selection::None);
+    cx.simulate_keystrokes("cmd-v");
+
+    assert_eq!(query(cx, &grid), "grace");
+    assert_eq!(column_values(cx, &grid, 0), ["grace"]);
+    assert!(!dirty(cx, &grid), "the marked cell kept its value");
+}
+
+#[gpui::test]
+fn clicking_the_search_box_keeps_what_was_typed_into_a_cell(cx: &mut TestAppContext) {
+    let (grid, cx) = ready(cx);
+    click_at(cx, "row-0", 10.0);
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    cx.simulate_input("!");
+    draw(cx);
+
+    click(cx, "search-box");
+    copy(cx, "ada!");
+    cx.simulate_keystrokes("cmd-v");
+
+    assert_eq!(table(cx, &grid)[1], "ada!,412");
+    assert_eq!(query(cx, &grid), "ada!");
+}
+
+#[gpui::test]
+fn pasting_reaches_the_find_field(cx: &mut TestAppContext) {
+    let (grid, cx) = ready(cx);
+    cx.simulate_keystrokes("cmd-f");
+    draw(cx);
+    copy(cx, "grace");
+    cx.simulate_keystrokes("cmd-v enter");
+
+    assert_eq!(mark(cx, &grid), cells((1, 0), (1, 0)));
+    assert_eq!(query(cx, &grid), "");
 }
 
 #[gpui::test]

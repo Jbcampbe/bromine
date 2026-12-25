@@ -4,9 +4,7 @@
 //! The changes themselves are in `bromine-core`. What is here is which cells the
 //! mark means and where the mark goes afterwards.
 
-use bromine_core::{
-    CoreError, clear_block, copy_block, fill_down, fill_right, parse_block, paste_block,
-};
+use bromine_core::{clear_block, copy_block, fill_down, fill_right, parse_block, paste_block};
 
 use super::selection::Selection;
 use super::*;
@@ -55,7 +53,7 @@ impl CsvGrid {
     }
 
     /// Paste the clipboard over the mark, growing the table when it runs off the
-    /// edge.
+    /// edge, or into the filter when nothing is marked.
     pub(super) fn paste_block(&mut self, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
@@ -65,7 +63,18 @@ impl CsvGrid {
             return;
         }
         if self.selection.is_none() {
-            self.tell("mark a cell to paste into", cx);
+            match block.as_slice() {
+                // One value, which is all a filter can match. Copying a line
+                // often brings its line break along, and reading the block has
+                // already dropped it.
+                [row] if row.len() == 1 => {
+                    self.notice = None;
+                    self.append_to_query(&row[0], cx);
+                }
+                // A block was meant for the table, and as a filter it would
+                // only hide every row.
+                _ => self.tell("mark a cell to paste more than one value", cx),
+            }
             return;
         }
 

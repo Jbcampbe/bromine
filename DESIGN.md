@@ -80,12 +80,12 @@ hierarchy, not a new scale for the app.
 ## Layout
 
 - A tab strip: one tab per open file, named after the file, with its close
-  affordance on the tab itself and an "open" action at the far right. The visible
+  affordance on the tab itself and "new" and "open" actions at the far right. The visible
   tab is distinguished by background, not by an underline or a heavier border.
   Tabs shrink and truncate rather than scrolling; a tab bar that scrolls is a
   later problem.
-- A native menu bar: **Bromine** (Services, Quit) and **File** (Open…, Save,
-  Close Tab). The key equivalent shown beside an item comes from the app's
+- A native menu bar: **Bromine** (Services, Quit) and **File** (New…, Open…,
+  Save, Close Tab). The key equivalent shown beside an item comes from the app's
   keymap, so the menu names the key the app actually listens for. There is
   deliberately no Edit menu yet: Copy and Cut are bound only inside the text
   editors' `TextEditor` context, and a menu item needs a global action. Save is
@@ -94,6 +94,17 @@ hierarchy, not a new scale for the app.
   explains itself in the error strip and the second quits; one keystroke must
   not be able to throw work away. `Workspace::request_quit` owns that rule so
   the menu item, the key equivalent, and any future dock menu share it.
+- A new-file strip, under the tab strip, only while it is asking. It offers the
+  four formats and underlines the letter that picks each one. It is a strip and
+  not a dialog for the same reason errors are: nothing covers the document, and
+  clicking back into the document is an answer too.
+- A new document is untitled until it is saved. The tab carries a working name
+  such as `Untitled.csv`, the status strip says "not saved yet" rather than
+  "saved", and the first Cmd+S asks where to put it. Saving never changes which
+  view a tab uses, so text saved as `.json` stays editable.
+- Saving never replaces a file the user was not asked about. The system panel asks
+  only about the name as typed, so when Bromine adds an extension and that file
+  exists, it refuses and says so.
 - A search bar, kept minimal: one field and a match count.
 - A find bar under it, only while it is open. The search bar answers "which rows"
   and hides the rest; the find bar answers "which cell" and hides nothing. It
@@ -151,7 +162,10 @@ hierarchy, not a new scale for the app.
   clear, fill, and adding, removing, duplicating, and moving rows and columns.
   Each is one undo step. Letters and digits still filter, so Backspace has two
   jobs: it empties the mark, and edits the filter when there is none. Typing a
-  filter drops the mark, so the two never compete.
+  filter drops the mark, so the two never compete. Paste follows the same rule,
+  for one value: a block with nowhere to go is refused, because as a filter it
+  would only hide every row. A caret in the search bar shows when both belong to
+  the filter, and clicking the bar drops the mark.
 - A paste repeats only when the mark is a whole number of blocks tall or wide.
   Past the last row or column it adds what it needs instead of dropping values.
 - Rows move only in file order. In a sorted or filtered view the row next door on
